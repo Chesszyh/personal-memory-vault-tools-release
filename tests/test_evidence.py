@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -188,11 +189,16 @@ class EvidenceManifestTests(unittest.TestCase):
     def test_non_utf8_filename_round_trips(self) -> None:
         raw_name = b"invalid-\xff"
         root_bytes = os.fsencode(self.root)
-        descriptor = os.open(
-            root_bytes + b"/" + raw_name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            0o600,
-        )
+        try:
+            descriptor = os.open(
+                root_bytes + b"/" + raw_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+        except OSError as error:
+            if error.errno == errno.EILSEQ:
+                self.skipTest("filesystem requires UTF-8 filenames")
+            raise
         try:
             os.write(descriptor, b"raw-name")
         finally:

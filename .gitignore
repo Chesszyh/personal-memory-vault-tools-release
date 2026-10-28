@@ -14,3 +14,5 @@ data/
 *.sqlite3
 *.db
 *.ndjson
+
+node_modules/

@@ -24,3 +24,6 @@ provides an explicit deletion or withdrawal event.
 The current implementation validates this envelope and its deterministic
 digest. Projection of interchange events into canonical schema v2 remains a
 later adapter-specific step; the validator does not write the archive.
+
+CUH activity documents use the separate bundle contract described in
+[导入 CUH 活动日报](cuh-import.md).

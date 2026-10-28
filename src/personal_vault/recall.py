@@ -242,57 +242,85 @@ class RecallRepository:
             raise ReaderError("memory requires an exact quote from a visible user message")
         return self.annotations.remember(message_id, quote, kind)
 
-    def profile(self) -> dict:
-        path = self.root / "memory" / "memory.sqlite"
+    def activity_search(self, query='', *, limit=8, budget_chars=6000):
+        from .activities import list_activities
+        _bound(limit, 1, 20, 'limit')
+        _bound(budget_chars, 500, 40000, 'budget_chars')
+        view = list_activities(vault_root=self.root, query=query, limit=limit)
+        remaining = budget_chars
         items = []
-        if path.exists():
-            db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
-            db.row_factory = sqlite3.Row
-            try:
-                rows = db.execute("""SELECT candidate_id, kind,
-                  coalesce(reviewed_statement, statement) AS statement,
-                  source_snapshot_key, source_conversation_identity_key AS conversation_id,
-                  source_message_identity_key AS message_id, message_create_time,
-                  status FROM candidates WHERE status = 'confirmed' ORDER BY kind, candidate_id""").fetchall()
-                items = [dict(r) for r in rows]
-            finally:
-                db.close()
-        for assertion in self.annotations.assertions():
-            try:
-                source = self._source(assertion["message_id"])
-            except ReaderError:
-                continue
-            items.append({"statement": assertion["quote"], "kind": assertion["kind"],
-                          "message_id": source["message_id"], "conversation_id": source["conversation_id"],
-                          "source_snapshot_key": source["snapshot_key"], "message_create_time": source["create_time"],
-                          "status": "user_requested", "reader_url": _reader_url(source)})
+        base = os.environ.get('PERSONAL_VAULT_READER_URL', 'http://127.0.0.1:8767').rstrip('/')
+        for item in view['items']:
+            if remaining <= 0:
+                break
+            clipped = _clip(item['report']['body'], query, remaining)
+            remaining -= len(clipped['text'])
+            items.append(dict(document_id=item['id'], version_id=item['version_id'],
+                local_date=item['local_date'], time_zone=item['time_zone'], source_kind=item['source_kind'],
+                citation_label=('活动模型总结：' if item['source_kind'] == 'model_summary' else '活动观察：') + item['report']['title'],
+                reader_url=base + item['reader_url'], evidence=item['evidence'], offline_complete=item['offline_complete'], **clipped))
+        return dict(items=items, returned_text_characters=budget_chars-remaining)
+
+    def activity_context(self, document_id, version_id, *, reference_index=None, budget_chars=6000):
+        from .activities import list_activities, activity_evidence, ActivityError
+        _bound(budget_chars, 500, 40000, 'budget_chars')
+        items = list_activities(vault_root=self.root, document_id=document_id, version_id=version_id)['items']
+        if not items:
+            raise ActivityError('activity document version was not found')
+        item = items[0]
+        if reference_index is not None:
+            reference = activity_evidence(vault_root=self.root, document_id=document_id, version_id=version_id,
+                                          reference_index=reference_index)
+            if 'content' in reference:
+                content = reference.pop('content')
+                reference.update(_clip(content, '', budget_chars))
+            return reference
+        return dict(document_id=document_id, version_id=version_id, source_kind=item['source_kind'],
+                    evidence=item['evidence'], **_clip(item['report']['body'], '', budget_chars))
+
+    def profile(self, *, as_of=None, scope_type='global', scope_key=None) -> dict:
+        from .memory_lifecycle import current_profile
+        from .profile import consolidate
+        view = current_profile(vault_root=self.root, as_of=as_of, scope_type=scope_type, scope_key=scope_key)
+        current, historical = [], []
         feedback = self.annotations.current()
-        current = []
-        historical = []
-        seen = set()
-        for item in items:
-            key = (item["message_id"], item["statement"])
-            if key in seen:
+        for candidate in view['items']:
+            item = dict(candidate, message_id=candidate['source_message_identity_key'],
+                        conversation_id=candidate['source_conversation_identity_key'])
+            if item['evidence']:
+                from .activities import list_activities
+                refs = item['evidence']
+                activities = list_activities(vault_root=self.root, document_id=refs['document_id'], version_id=refs['version_id'])['items']
+                if activities:
+                    item['reader_url'] = os.environ.get('PERSONAL_VAULT_READER_URL', 'http://127.0.0.1:8767').rstrip('/') + activities[0]['reader_url']
+                    current.append(item)
                 continue
-            seen.add(key)
             try:
-                source = self._source(item["message_id"])
+                source = self._source(item['message_id'])
             except ReaderError:
                 continue
-            item["reader_url"] = _reader_url(source)
-            item["create_time"] = source["create_time"]
+            item['reader_url'] = _reader_url(source)
+            item['create_time'] = source['create_time']
             self._annotate(item, feedback)
-            correction = feedback.get(item["message_id"])
-            if correction and correction["action"] != "restored":
-                if correction["action"] == "excluded":
-                    continue
-                item["feedback"] = correction
-                historical.append(item)
+            correction = feedback.get(item['message_id'])
+            if correction and correction['action'] != 'restored':
+                if correction['action'] != 'excluded':
+                    historical.append(dict(item, feedback=correction))
             else:
                 current.append(item)
-        from .profile import consolidate
-        return {"items": current, "historical_items": historical, "observed": consolidate(self),
-                "scope": "confirmed_or_user_requested_with_source", "as_of": date.today().isoformat()}
+        # Message-level requests lack candidate validity and remain historical until reviewed.
+        for assertion in self.annotations.assertions():
+            correction = feedback.get(assertion['message_id'])
+            if correction and correction['action'] == 'excluded':
+                continue
+            try:
+                source = self._source(assertion['message_id'])
+            except ReaderError:
+                continue
+            historical.append(dict(assertion, statement=assertion['quote'], status='user_requested',
+                interpretation='historical_statement', reader_url=_reader_url(source),
+                feedback=correction, review_reasons=['unknown_scope', 'unknown_validity']))
+        return dict(view, items=current, historical_items=historical, observed=consolidate(self))
 
 
 def main(argv=None):
@@ -325,11 +353,23 @@ def main(argv=None):
     remember.add_argument("message_id")
     remember.add_argument("quote")
     remember.add_argument("--kind", default="statement")
-    commands.add_parser("profile")
+    profile = commands.add_parser("profile")
+    profile.add_argument("--as-of")
+    profile.add_argument("--scope-type", default="global")
+    profile.add_argument("--scope-key")
+    activity = commands.add_parser('activity-search')
+    activity.add_argument('query', nargs='?', default='')
+    activity.add_argument('--limit', type=int, default=8)
+    activity.add_argument('--budget-chars', type=int, default=6000)
+    activity_context = commands.add_parser('activity-context')
+    activity_context.add_argument('document_id')
+    activity_context.add_argument('version_id', type=int)
+    activity_context.add_argument('--reference-index', type=int)
+    activity_context.add_argument('--budget-chars', type=int, default=6000)
     args = vars(parser.parse_args(argv))
     root, command = args.pop("vault_root"), args.pop("command")
     try:
-        result = getattr(RecallRepository(root), command)(**args)
+        result = getattr(RecallRepository(root), command.replace("-", "_"))(**args)
     except (ValueError, ReaderError, OSError, sqlite3.Error) as error:
         parser.exit(2, f"error: {error}\n")
     print(json.dumps(result, ensure_ascii=False))

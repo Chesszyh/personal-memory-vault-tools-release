@@ -448,7 +448,7 @@ class ExtensionRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ExtensionRecoveryError, "branded Google Chrome"):
             inspect_compatible_chrome_binary(branded)
         with self.assertRaisesRegex(ExtensionRecoveryError, "compatible Chrome"):
-            inspect_compatible_chrome_binary("/bin/true")
+            inspect_compatible_chrome_binary(self.bubblewrap)
 
     def test_prepares_two_independent_verified_replay_copies(self) -> None:
         prepared = self._prepare()
@@ -781,7 +781,7 @@ class ExtensionRecoveryTests(unittest.TestCase):
             [installed.production_bundle_sha256],
         )
         with self.assertRaisesRegex(ExtensionRecoveryError, "bubblewrap"):
-            build_isolated_chrome_argv(installed.root, bwrap_binary="/bin/true")
+            build_isolated_chrome_argv(installed.root, bwrap_binary=self.chrome_for_testing)
 
     def test_runs_only_bound_interactive_phases_and_waits_for_exit(self) -> None:
         replay = self._prepare().replays[0]

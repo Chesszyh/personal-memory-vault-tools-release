@@ -27,7 +27,7 @@ bash integrations/pi/launch.sh --print '我之前关于国际象棋相关项目�
 
 搜索与上下文中的 `reader_url` 使用简短的 `?source=记录ID`，由同一 vault 的数据库解析为来源快照、会话和消息。打开后，阅读器会定位并高亮该消息；先运行 `scripts/workbench.sh` 启动本地服务。使用不同地址时，设置 `PERSONAL_VAULT_READER_URL` 为阅读器根地址。保留原数据库时链接持续有效，重新导入到全新数据库后应重新取得引用。
 
-`memory_profile` 包含已确认条目、用户明确要求保存的原话，以及自动按相同原话合并的 `observed.groups`。自动分组保留多个来源和陈述时间，是历史证据，不是当前事实。不同陈述保留分开，较新消息不会自动覆盖旧消息。画像不会批量改成 confirmed，也不要求用户先处理审核队列。
+`memory_profile` 的 `items` 仅含指定日期与作用域适用的确认条目；未知适用性和冲突保留在 `needs_review`。用户要求保存但尚无生命周期的原话在 `historical_items`，自动分组在 `observed.groups`。自动分组保留多个来源和陈述时间，是历史证据，不是当前事实。不同陈述保留分开，较新消息不会自动覆盖旧消息。画像不会批量改成 confirmed，也不要求用户先处理审核队列。
 
 `memory_remember` 只保存原消息中实际存在的用户原话；`memory_feedback` 记录用户明确的过时、引用、排除、更正或恢复指令。纠错写入独立的 `memory/annotations.sqlite`，保留完整修改历史及替代消息关系。排除的正文不会再进入关键词检索、语义检索、上下文或画像；归档阅读器仍保留原始证据。
 
@@ -92,3 +92,5 @@ env PYTHONPATH=src python -m personal_vault.recall VAULT_ROOT search '国际象�
 env PYTHONPATH=src python -m personal_vault.recall VAULT_ROOT context CONVERSATION_ID --message-id MESSAGE_ID
 env PYTHONPATH=src python -m personal_vault.recall VAULT_ROOT profile
 ```
+
+活动日报使用 `memory_activity_search` 和 `memory_activity_context`，规则见 [CUH 导入](cuh-import.md)。画像日期与作用域见 [记忆生命周期](memory-lifecycle.md)。

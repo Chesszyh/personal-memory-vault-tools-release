@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from personal_vault.memory_lifecycle import update_lifecycle
 from personal_vault.memory_store import decide_memory_candidate, scan_memory_candidates
 from personal_vault.migration import MigrationError, build_chatgpt_migration_pack
 from tests.test_reader import ReaderFixture
@@ -32,6 +33,9 @@ class MigrationPackTests(unittest.TestCase):
         decide_memory_candidate(
             vault_root=self.vault, candidate_id=self.candidate_id, status="confirmed"
         )
+
+        update_lifecycle(vault_root=self.vault, candidate_id=self.candidate_id, scope_type='global',
+                         valid_from='2026-01-01', applicability='active')
 
     def tearDown(self) -> None:
         self.temporary.cleanup()

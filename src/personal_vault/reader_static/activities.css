@@ -1,0 +1,50 @@
+body.activity-page { min-width: 320px; }
+.activity-shell { display: grid; grid-template-columns: 238px minmax(0, 1fr); height: 100dvh; overflow: hidden; }
+.activity-sidebar { display: flex; flex-direction: column; gap: 34px; padding: 30px 18px 20px; background: var(--rail); border-right: 1px solid var(--line); }
+.activity-brand { padding: 0 10px; font-size: 15px; font-weight: 650; text-decoration: none; color: var(--ink); }
+.activity-sidebar nav { display: grid; gap: 6px; }
+.activity-sidebar nav a { padding: 11px 14px; border-radius: var(--radius-md); color: var(--ink-soft); text-decoration: none; }
+.activity-sidebar nav a:hover, .activity-sidebar nav [aria-current] { background: var(--raised); color: var(--ink); }
+.activity-sidebar nav [aria-current] { box-shadow: var(--shadow-soft); font-weight: 600; }
+.activity-sidebar-note { margin: auto 10px 0; color: var(--ink-faint); font-size: 12px; }
+.activity-main { min-width: 0; overflow: auto; overscroll-behavior: contain; }
+.activity-header { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 34px clamp(20px, 5vw, 64px) 24px; border-bottom: 1px solid var(--line); }
+.activity-eyebrow { font-size: 12px; color: var(--ink-faint); }
+.activity-header h1 { margin: 8px 0 0; font-size: 25px; letter-spacing: -.03em; }
+.activity-content { max-width: 1040px; padding: 28px clamp(20px, 5vw, 64px) 60px; margin: auto; }
+#activity-search { display: flex; gap: 10px; }
+#activity-query { flex: 1; min-width: 0; border: 1px solid var(--line-strong); border-radius: var(--radius-md); padding: 11px 14px; background: var(--raised); }
+.activity-button { flex-shrink: 0; border: 1px solid var(--line-strong); border-radius: var(--radius-md); padding: 10px 14px; background: var(--raised); color: var(--ink); }
+.activity-primary { background: var(--accent); color: var(--page); border-color: var(--accent); }
+#activity-status { min-height: 18px; margin: 18px 0; font-size: 12px; color: var(--ink-faint); }
+#activity-list { display: grid; gap: 24px; }
+.activity-card { padding: 26px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--raised); box-shadow: var(--shadow-soft); min-width: 0; }
+.activity-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; color: var(--ink-faint); font-size: 12px; }
+.activity-kind { color: var(--blue); }
+.activity-card h2 { margin: 14px 0 18px; font-size: 20px; }
+.activity-card h2 a { color: var(--ink); text-decoration: none; }
+.activity-card h2 a:hover { text-decoration: underline; }
+.activity-body { line-height: 1.8; overflow-wrap: anywhere; }
+.activity-evidence { margin-top: 24px; border-top: 1px solid var(--line); padding-top: 16px; }
+.activity-evidence > h3 { margin: 0 0 12px; font-size: 13px; color: var(--ink-soft); }
+.activity-evidence details { margin-top: 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 12px; }
+.activity-evidence summary { cursor: pointer; color: var(--ink-soft); overflow-wrap: anywhere; }
+.activity-evidence pre { font: 12px/1.7 var(--font-ui); white-space: pre-wrap; overflow-wrap: anywhere; }
+.activity-empty { padding: 65px 24px; text-align: center; border: 1px dashed var(--line-strong); border-radius: var(--radius-lg); }
+.activity-empty h2 { font-size: 18px; margin: 0 0 12px; }
+.activity-empty p { color: var(--ink-soft); line-height: 1.7; margin: 0; }
+@media (max-width: 700px) {
+  .activity-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .activity-sidebar { flex-direction: row; align-items: center; flex-wrap: wrap; gap: 14px; padding: 16px 20px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .activity-brand { padding: 0; font-size: 13px; }
+  .activity-sidebar nav { display: flex; margin-left: auto; }
+  .activity-sidebar nav a { padding: 8px 10px; font-size: 12px; }
+  .activity-sidebar-note { display: none; }
+  .activity-header { padding-top: 24px; }
+  .activity-header h1 { font-size: 22px; }
+  .activity-card { padding: 20px; }
+  #activity-search { flex-wrap: wrap; }
+  #activity-query { flex-basis: 180px; }
+}
+
+.activity-page .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }

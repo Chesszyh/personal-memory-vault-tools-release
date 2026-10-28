@@ -1,13 +1,14 @@
 import contextlib
 import io
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
-from personal_vault.update_export import latest_export, main
+from personal_vault.update_export import extract_export, latest_export, main
 from tests import test_chatgpt_export
 
 
@@ -54,3 +55,39 @@ class UpdateExportTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as result:
                 main([temporary])
             self.assertEqual(result.exception.code, 1)
+
+
+class ZipIdentityTests(unittest.TestCase):
+    def test_same_path_size_and_mtime_with_changed_content_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            archive = root / "export.zip"
+            def write(value):
+                with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
+                    bundle.writestr("conversations.json", value)
+            write('["before"]')
+            original = archive.stat()
+            extracted = extract_export(archive, root / "vault", "snapshot")
+            self.assertEqual(extract_export(archive, root / "vault", "snapshot"), extracted)
+            write('["after!"]')
+            os.utime(archive, ns=(original.st_atime_ns, original.st_mtime_ns))
+            self.assertEqual(archive.stat().st_size, original.st_size)
+            self.assertEqual(archive.stat().st_mtime_ns, original.st_mtime_ns)
+            with self.assertRaisesRegex(ValueError, "source-id"):
+                extract_export(archive, root / "vault", "snapshot")
+            self.assertEqual((extracted / "conversations.json").read_text(), '["before"]')
+            fresh = extract_export(archive, root / "vault", "snapshot-new")
+            self.assertEqual((fresh / "conversations.json").read_text(), '["after!"]')
+
+    def test_legacy_marker_cannot_certify_existing_extraction(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            archive = root / "export.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("conversations.json", "[]")
+            extract_export(archive, root / "vault", "snapshot")
+            marker = root / "vault/evidence/zip/snapshot.zip-input.json"
+            stat = archive.stat()
+            marker.write_text(json.dumps({"path": str(archive), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}))
+            with self.assertRaisesRegex(ValueError, "source-id"):
+                extract_export(archive, root / "vault", "snapshot")

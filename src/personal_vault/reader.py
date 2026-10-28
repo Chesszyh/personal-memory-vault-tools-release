@@ -15,19 +15,25 @@ import urllib.parse
 from collections import Counter
 from dataclasses import dataclass
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Mapping, Sequence
 
+from .local_http import LocalRequestHandler, validate_bind_host
 from .database import SCHEMA_VERSION
 from .annotations import AnnotationStore
 from .pi_archive import PiArchive
+from .reader_content import message_presentation
 
 
 STATIC_ROOT = Path(__file__).with_name("reader_static")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _STATIC_FILES = {
+    "/activities": ("activities.html", "text/html; charset=utf-8"),
+    "/static/activities.css": ("activities.css", "text/css; charset=utf-8"),
+    "/static/activities.js": ("activities.js", "text/javascript; charset=utf-8"),
     "/static/annotations.js": ("annotations.js", "text/javascript; charset=utf-8"),
+    "/static/rich_components.js": ("rich_components.js", "text/javascript; charset=utf-8"),
     "/static/markdown.js": ("markdown.js", "text/javascript; charset=utf-8"),
     "/static/vendor/katex.js": ("vendor/katex.js", "text/javascript; charset=utf-8"),
     "/static/vendor/marked.js": ("vendor/marked.js", "text/javascript; charset=utf-8"),
@@ -209,44 +215,35 @@ class ReaderRepository:
             raise ReaderError("source message was not found", status=HTTPStatus.NOT_FOUND)
         return dict(row)
 
-    def library(self, *, query: str = "", limit: int = 50, offset: int = 0) -> dict[str, Any]:
-        """List the last observation of every conversation across accounts."""
+    def library(self, *, query="", limit=50, offset=0, identity_scope=None, snapshot_id=None,
+                month=None, date_from=None, date_to=None, project=None, time_zone="UTC"):
+        """Merge identities across observations before applying calendar and project filters."""
+        from .reader_library import query_library
         limit, offset = _pagination(limit, offset, maximum=200)
         query = query.strip()
-        if len(query) > 512:
+        if len(query)>512:
             raise ReaderError("search query is too long", code="query_too_long")
-        parameters: list[Any] = []
-        where = ""
-        if query:
-            literal = f"%{_escape_like(query)}%"
-            parameters.append(literal)
-            if len(query) <= 2:
-                match = "sd.content LIKE ? ESCAPE '\\'"
-                parameters.append(literal)
-            else:
-                match = "sd.id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)"
-                parameters.append('"' + query.replace('"', '""') + '"')
-            where = f"""AND (cv.title LIKE ? ESCAPE '\\' OR EXISTS (
-              SELECT 1 FROM node_identities ni
-              CROSS JOIN node_observations no ON no.node_identity_id=ni.id AND no.snapshot_id=o.snapshot_id
-              CROSS JOIN message_observations mo ON mo.snapshot_id=no.snapshot_id AND mo.message_identity_id=no.message_identity_id
-              CROSS JOIN search_documents sd ON sd.message_version_id=mo.message_version_id
-              WHERE ni.conversation_identity_id=ci.id AND {match}))"""
-        sql = f"""WITH observed AS (
-          SELECT co.*, row_number() OVER (PARTITION BY conversation_identity_id
-            ORDER BY s.captured_at_us DESC,s.id DESC) AS rank
-          FROM conversation_observations co JOIN snapshots s ON s.id=co.snapshot_id
-        ), selected AS (
-          SELECT ci.identity_key,ci.native_id,cv.title,cv.create_time,cv.update_time,o.snapshot_id
-          FROM observed o JOIN conversation_identities ci ON ci.id=o.conversation_identity_id
-          JOIN conversation_versions cv ON cv.id=o.conversation_version_id
-          WHERE o.rank=1 {where}
-        ) SELECT *,count(*) OVER () AS total FROM selected
-          ORDER BY coalesce(update_time,create_time,0) DESC,identity_key LIMIT ? OFFSET ?"""
+        labels = AnnotationStore(self.vault_root).project_labels()
+        try:
+            with self._connection() as database:
+                return query_library(database, labels, query=query, limit=limit, offset=offset,
+                    identity_scope=identity_scope, snapshot_id=snapshot_id, month=month,
+                    date_from=date_from, date_to=date_to, project=project, time_zone=time_zone)
+        except ValueError as error:
+            raise ReaderError(str(error), code="invalid_filter") from error
+
+    def label_project(self, project_id, label):
+        if not isinstance(project_id, str):
+            raise ReaderError("项目标识需为文本。", code="invalid_project")
+        from .reader_library import PROJECT_ID_SQL
         with self._connection() as database:
-            rows = database.execute(sql, (*parameters, limit, offset)).fetchall()
-        items = [{key: row[key] for key in row.keys() if key != "total"} for row in rows]
-        return {"items": items, "pagination": _pagination_payload(limit, offset, int(rows[0]["total"]) if rows else 0)}
+            found = database.execute(f"""SELECT 1 FROM conversation_versions cv
+              JOIN conversation_identities ci ON ci.id=cv.conversation_identity_id
+              JOIN sources o ON o.id=ci.source_id
+              WHERE o.identity_scope||':'||({PROJECT_ID_SQL})=? LIMIT 1""", (project_id,)).fetchone()
+        if found is None:
+            raise ReaderError("项目未在归档中找到。", code="project_not_found")
+        return AnnotationStore(self.vault_root).label_project(project_id, label)
 
     def list_conversations(
         self,
@@ -1061,6 +1058,7 @@ class ReaderRepository:
             result.setdefault(int(row["message_observation_id"]), []).append(
                 {
                     "ordinal": int(row["ordinal"]),
+                    "reference": row["reference_value"],
                     "name": name or "未命名附件",
                     "mime": mimetypes.guess_type(str(name or ""))[0] or "application/octet-stream",
                     "size_bytes": row["size_bytes"],
@@ -1128,6 +1126,7 @@ class ReaderRepository:
             result.setdefault(int(row["message_observation_id"]), []).append(
                 {
                     "ordinal": int(row["ordinal"]),
+                    "reference": row["reference_value"],
                     "name": name,
                     "mime": mimetypes.guess_type(str(name))[0]
                     or "application/octet-stream",
@@ -1464,10 +1463,12 @@ def create_reader_server(
     host: str = "127.0.0.1",
     port: int = 0,
 ) -> ThreadingHTTPServer:
-    """Create a loopback-only reader server; the caller owns its lifecycle."""
+    """Create a reader server with an explicit IPv4 bind address; the caller owns its lifecycle."""
 
-    if host != "127.0.0.1":
-        raise ReaderError("the archive reader may only bind to 127.0.0.1", code="unsafe_bind")
+    try:
+        host = validate_bind_host(host)
+    except ValueError as error:
+        raise ReaderError(str(error), code="invalid_host") from error
     try:
         numeric_port = int(port)
     except (TypeError, ValueError) as error:
@@ -1485,7 +1486,7 @@ def create_reader_server(
         raise ReaderError("the local reader port could not be opened", code="bind_failed") from error
 
 
-class _ReaderRequestHandler(BaseHTTPRequestHandler):
+class _ReaderRequestHandler(LocalRequestHandler):
     protocol_version = "HTTP/1.1"
     reader_repository: ReaderRepository
 
@@ -1494,6 +1495,23 @@ class _ReaderRequestHandler(BaseHTTPRequestHandler):
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path in _STATIC_FILES:
                 self._serve_static(parsed.path)
+                return
+            if parsed.path in ('/api/activities', '/api/activity-evidence'):
+                from .activities import ActivityError, list_activities, activity_evidence
+                query = urllib.parse.parse_qs(parsed.query)
+                try:
+                    if parsed.path == '/api/activities':
+                        result = list_activities(vault_root=self.reader_repository.vault_root,
+                            query=_optional_query_text(query, 'q'), limit=_query_int(query, 'limit', 50),
+                            document_id=_optional_query_text(query, 'document') or None,
+                            version_id=_query_int(query, 'version', 0) or None)
+                    else:
+                        result = activity_evidence(vault_root=self.reader_repository.vault_root,
+                            document_id=_optional_query_text(query, 'document'), version_id=_query_int(query, 'version', 0),
+                            reference_index=_query_int(query, 'reference', -1))
+                except ActivityError as error:
+                    raise ReaderError(str(error)) from error
+                self._send_json(result)
                 return
             if parsed.path == "/api/snapshots":
                 query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
@@ -1529,7 +1547,14 @@ class _ReaderRequestHandler(BaseHTTPRequestHandler):
                 query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
                 self._send_json(self.reader_repository.library(
                     query=_optional_query_text(query, "q"), limit=_query_int(query, "limit", 50),
-                    offset=_query_int(query, "offset", 0)))
+                    offset=_query_int(query, "offset", 0),
+                    identity_scope=_optional_query_text(query,"account") or None,
+                    snapshot_id=_query_int(query,"snapshot_id",0) or None,
+                    month=_optional_query_text(query,"month") or None,
+                    date_from=_optional_query_text(query,"date_from") or None,
+                    date_to=_optional_query_text(query,"date_to") or None,
+                    project=_optional_query_text(query,"project") or None,
+                    time_zone=_optional_query_text(query,"time_zone") or "UTC"))
                 return
             if parsed.path == "/api/conversations":
                 query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
@@ -1619,7 +1644,7 @@ class _ReaderRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urllib.parse.urlsplit(self.path).path
-        if path not in ("/api/feedback", "/api/bookmarks", "/api/position"):
+        if path not in ("/api/feedback", "/api/bookmarks", "/api/position", "/api/project-label"):
             self._method_not_allowed()
             return
         try:
@@ -1632,7 +1657,9 @@ class _ReaderRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError("request body must be a JSON object")
             store = AnnotationStore(self.reader_repository.vault_root)
-            if path == "/api/feedback":
+            if path == "/api/project-label":
+                result = self.reader_repository.label_project(payload["project_id"], payload["label"])
+            elif path == "/api/feedback":
                 from .recall import RecallRepository
                 result = RecallRepository(self.reader_repository.vault_root).feedback(**payload)
             elif path == "/api/bookmarks":
@@ -1823,7 +1850,7 @@ def _node_payload(
             "update_time": row["message_update_time"],
             "status": row["message_status"],
             "recipient": row["recipient"],
-            "text": row["message_text"] or "",
+            **message_presentation(_parse_json(row["message_raw_json"], {}), row["message_text"] or ""),
             "model": _message_model(row["message_raw_json"]),
             "attachments": attachments.get(int(row["message_observation_id"]), []),
         }

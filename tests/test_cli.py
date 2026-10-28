@@ -81,7 +81,7 @@ class CliTests(unittest.TestCase):
         ):
             self.assertIn(command, help_text)
 
-    def test_reader_help_and_serve_are_loopback_only(self) -> None:
+    def test_reader_defaults_to_loopback_and_reports_read_only(self) -> None:
         output = io.StringIO()
         with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as exit:
             main(["read", "serve", "--help"])
@@ -104,6 +104,7 @@ class CliTests(unittest.TestCase):
         create.assert_called_once_with(
             expected_vault / "canonical" / "archive.sqlite",
             expected_vault,
+            host="127.0.0.1",
             port=0,
         )
         server.server_close.assert_called_once_with()
@@ -125,12 +126,17 @@ class CliTests(unittest.TestCase):
                 "personal_vault.cli.create_memory_review_server", return_value=server
             ) as create, contextlib.redirect_stdout(output):
                 self.assertEqual(
-                    main(["memory", "serve", str(vault), "--port", "0"]), 0
+                    main(["memory", "serve", str(vault), "--host", "0.0.0.0", "--port", "0"]), 0
                 )
             expected_vault = vault.resolve()
-        create.assert_called_once_with(expected_vault, port=0)
+        create.assert_called_once_with(expected_vault, host="0.0.0.0", port=0)
         server.server_close.assert_called_once_with()
         self.assertIn('"auto_save": true', output.getvalue())
+
+    def test_network_binding_is_opt_in_for_both_services(self):
+        for command in ('read', 'memory'):
+            self.assertEqual(build_parser().parse_args([command, 'serve', 'vault']).host, '127.0.0.1')
+            self.assertEqual(build_parser().parse_args([command, 'serve', 'vault', '--host', '0.0.0.0']).host, '0.0.0.0')
 
     def test_extension_recovery_errors_exit_cleanly(self) -> None:
         error = io.StringIO()

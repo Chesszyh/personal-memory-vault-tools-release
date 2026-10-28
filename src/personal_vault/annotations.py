@@ -33,6 +33,7 @@ class AnnotationStore:
                   snapshot_key TEXT NOT NULL, conversation_id TEXT NOT NULL,
                   message_id TEXT NOT NULL, updated_at TEXT NOT NULL,
                   PRIMARY KEY(snapshot_key, conversation_id));
+                CREATE TABLE IF NOT EXISTS project_labels (project_id TEXT PRIMARY KEY, label TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS assertions (
                   id INTEGER PRIMARY KEY, message_id TEXT NOT NULL, quote TEXT NOT NULL,
                   kind TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -110,3 +111,21 @@ class AnnotationStore:
             return []
         with self.connect() as db:
             return [dict(r) for r in db.execute("SELECT * FROM assertions ORDER BY id DESC")]
+
+
+    def project_labels(self):
+        if not self.path.exists():
+            return {}
+        with self.connect() as db:
+            return dict(db.execute('SELECT project_id,label FROM project_labels'))
+
+    def label_project(self, project_id, label):
+        if not isinstance(label, str) or len(label)>120:
+            raise ValueError('项目名称需为不超过 120 字的文本。')
+        label=' '.join(label.split())
+        with self.connect() as db:
+            if label:
+                db.execute('INSERT OR REPLACE INTO project_labels VALUES(?,?)',(project_id,label))
+            else:
+                db.execute('DELETE FROM project_labels WHERE project_id=?',(project_id,))
+        return dict(project_id=project_id,label=label)

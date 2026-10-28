@@ -57,6 +57,8 @@ from personal_vault.migration import (
     build_chatgpt_migration_pack,
 )
 from personal_vault.interchange import InterchangeError, validate_interchange_jsonl
+from personal_vault.activities import ActivityError, export_cuh, import_cuh, list_activities, scan_activity_candidates, verify_activities
+from personal_vault.memory_lifecycle import LifecycleError, update_lifecycle, relate_memories, undo_lifecycle, memory_history
 from personal_vault.workflow import WorkflowError, update_chatgpt_official
 
 
@@ -294,19 +296,20 @@ def build_parser() -> argparse.ArgumentParser:
     read_commands = read_parser.add_subparsers(dest="read_command", required=True)
     read_serve = read_commands.add_parser(
         "serve",
-        help="Start the offline archive reader on 127.0.0.1.",
-        description="Start the offline archive reader on 127.0.0.1 only.",
+        help="Start the offline archive reader (loopback by default).",
+        description="Start the offline archive reader; loopback access is the default.",
     )
     read_serve.add_argument(
         "vault_root",
         type=Path,
         help="Vault root containing canonical/archive.sqlite and assets/sha256/.",
     )
+    read_serve.add_argument("--host", default="127.0.0.1", help="IPv4 bind address; use 0.0.0.0 to allow network access (default: 127.0.0.1).")
     read_serve.add_argument(
         "--port",
         type=int,
         default=8765,
-        help="Loopback TCP port (default: 8765; use 0 to choose a free port).",
+        help="TCP port (default: 8765; use 0 to choose a free port).",
     )
 
     update_parser = commands.add_parser(
@@ -381,6 +384,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     verify_snapshot.add_argument("archive_root", type=Path)
 
+    cuh = commands.add_parser("cuh", help="Export, import and search source-linked CUH daily reports.")
+    cuh_commands = cuh.add_subparsers(dest="cuh_command", required=True)
+    cuh_export = cuh_commands.add_parser("export")
+    cuh_export.add_argument("cuh_root", type=Path)
+    cuh_export.add_argument("destination", type=Path)
+    for field in ("identity-scope", "device-id", "snapshot-id"):
+        cuh_export.add_argument("--" + field, required=True)
+    cuh_export.add_argument("--day", action="append", dest="days")
+    cuh_export.add_argument("--include-events", action="store_true")
+    cuh_import = cuh_commands.add_parser("import")
+    cuh_import.add_argument("bundle", type=Path)
+    cuh_import.add_argument("vault_root", type=Path)
+    cuh_scan = cuh_commands.add_parser("scan")
+    cuh_scan.add_argument("vault_root", type=Path)
+    cuh_scan.add_argument("--snapshot-id", type=int, required=True)
+    cuh_search = cuh_commands.add_parser("search")
+    cuh_search.add_argument("vault_root", type=Path)
+    cuh_search.add_argument("query", nargs="?", default="")
+    cuh_search.add_argument("--limit", type=int, default=50)
+    cuh_verify = cuh_commands.add_parser("verify")
+    cuh_verify.add_argument("vault_root", type=Path)
+
     memory_parser = commands.add_parser(
         "memory", help="Create and review evidence-linked personal memory candidates."
     )
@@ -402,10 +427,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     memory_decide.add_argument("--note")
     memory_profile = memory_commands.add_parser(
-        "profile", help="Render only confirmed candidates as a source-linked Markdown profile."
+        "profile", help="Render memories applicable on the requested date and scope; report unresolved items."
     )
     memory_profile.add_argument("vault_root", type=Path)
     memory_profile.add_argument("--output", type=Path)
+    memory_profile.add_argument("--as-of")
+    memory_profile.add_argument("--scope-type", default="global")
+    memory_profile.add_argument("--scope-key")
+    memory_profile.add_argument("--known-at")
+    memory_profile.add_argument("--historical-confirmed", action="store_true", help="Export all historical confirmations instead of current applicability.")
+    lifecycle = memory_commands.add_parser("lifecycle", help="Set memory scope and dated applicability.")
+    lifecycle.add_argument("vault_root", type=Path)
+    lifecycle.add_argument("candidate_id")
+    lifecycle.add_argument("--scope-type", default="unknown")
+    lifecycle.add_argument("--scope-key")
+    lifecycle.add_argument("--valid-from")
+    lifecycle.add_argument("--valid-until")
+    lifecycle.add_argument("--applicability", choices=("unknown", "active", "ended"), default="unknown")
+    relation = memory_commands.add_parser("relate", help="Replace or explicitly adjudicate conflicting memories.")
+    relation.add_argument("vault_root", type=Path)
+    relation.add_argument("candidate_id")
+    relation.add_argument("other_id")
+    relation.add_argument("--relation", choices=("supersedes", "conflict", "resolve_conflict"), required=True)
+    relation.add_argument("--effective-from")
+    undo = memory_commands.add_parser("undo")
+    undo.add_argument("vault_root", type=Path)
+    undo.add_argument("event_id", type=int)
+    history = memory_commands.add_parser("history")
+    history.add_argument("vault_root", type=Path)
+    history.add_argument("--candidate-id")
     memory_review = memory_commands.add_parser(
         "review", help="Render pending candidates as a portable, script-free HTML snapshot."
     )
@@ -413,12 +463,13 @@ def build_parser() -> argparse.ArgumentParser:
     memory_review.add_argument("--output", type=Path)
     memory_serve = memory_commands.add_parser(
         "serve",
-        help="Run the interactive review workbench on 127.0.0.1.",
-        description="Run the auto-saving interactive review workbench on 127.0.0.1.",
+        help="Run the interactive review workbench (loopback by default).",
+        description="Run the auto-saving interactive review workbench; loopback access is the default.",
     )
     memory_serve.add_argument("vault_root", type=Path)
+    memory_serve.add_argument("--host", default="127.0.0.1", help="IPv4 bind address; use 0.0.0.0 to allow network access (default: 127.0.0.1).")
     memory_serve.add_argument(
-        "--port", type=int, default=8766, help="Loopback TCP port; use 0 for an available port."
+        "--port", type=int, default=8766, help="TCP port; use 0 for an available port."
     )
 
     migration_parser = commands.add_parser(
@@ -432,6 +483,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     migration_chatgpt.add_argument("vault_root", type=Path)
     migration_chatgpt.add_argument("output_directory", type=Path)
+    migration_chatgpt.add_argument("--as-of")
+    migration_chatgpt.add_argument("--scope-type", default="global")
+    migration_chatgpt.add_argument("--scope-key")
 
     analyze_parser = commands.add_parser(
         "analyze", help="Write deterministic non-LLM archive analysis reports."
@@ -635,7 +689,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "read" and args.read_command == "serve":
             vault_root = args.vault_root.resolve(strict=True)
             database_path = vault_root / "canonical" / "archive.sqlite"
-            server = create_reader_server(database_path, vault_root, port=args.port)
+            server = create_reader_server(database_path, vault_root, host=args.host, port=args.port)
             try:
                 host, port = server.server_address[:2]
                 print(
@@ -768,6 +822,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 0 if result.ok else 1
+        if args.command == "cuh":
+            handlers = {"export": export_cuh, "import": import_cuh, "scan": scan_activity_candidates,
+                        "search": list_activities, "verify": verify_activities}
+            fields = dict(vars(args))
+            fields.pop("command")
+            fields.pop("cuh_command")
+            print(json.dumps(handlers[args.cuh_command](**fields), ensure_ascii=False))
+            return 0
+        if args.command == "memory" and args.memory_command in ("lifecycle", "relate", "undo", "history"):
+            handlers = {"lifecycle": update_lifecycle, "relate": relate_memories, "undo": undo_lifecycle, "history": memory_history}
+            fields = dict(vars(args))
+            fields.pop("command")
+            fields.pop("memory_command")
+            print(json.dumps(handlers[args.memory_command](**fields), ensure_ascii=False))
+            return 0
         if args.command == "memory" and args.memory_command == "scan":
             result = scan_memory_candidates(
                 vault_root=args.vault_root, snapshot_id=args.snapshot_id
@@ -785,7 +854,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "memory" and args.memory_command == "profile":
             result = export_confirmed_profile(
-                vault_root=args.vault_root, output_path=args.output
+                vault_root=args.vault_root, output_path=args.output, current=not args.historical_confirmed,
+                as_of=args.as_of, scope_type=args.scope_type, scope_key=args.scope_key, known_at=args.known_at
             )
             print(json.dumps({**asdict(result), "path": str(result.path)}, ensure_ascii=False))
             return 0
@@ -797,7 +867,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "memory" and args.memory_command == "serve":
             vault_root = args.vault_root.resolve(strict=True)
-            server = create_memory_review_server(vault_root, port=args.port)
+            server = create_memory_review_server(vault_root, host=args.host, port=args.port)
             try:
                 host, port = server.server_address[:2]
                 print(
@@ -820,7 +890,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "migration" and args.migration_command == "chatgpt":
             result = build_chatgpt_migration_pack(
-                vault_root=args.vault_root, output_directory=args.output_directory
+                vault_root=args.vault_root, output_directory=args.output_directory, as_of=args.as_of, scope_type=args.scope_type, scope_key=args.scope_key
             )
             print(
                 json.dumps(
@@ -861,6 +931,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
     except (
+        ActivityError,
+        LifecycleError,
         EvidenceError,
         ChatGPTImportError,
         DatabaseSchemaError,

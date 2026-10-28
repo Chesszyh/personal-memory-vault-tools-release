@@ -1,5 +1,5 @@
 import {addMessageActions, addBookmarksButton, trackPosition, savedPosition} from "./annotations.js";
-import { renderMarkdown } from "./markdown.js";
+import { renderMarkdown, cleanCitationMarkers } from "./markdown.js";
 
 const API = Object.freeze({
   library: "/api/library",
@@ -14,6 +14,8 @@ const PAGE_SIZE = 50;
 const state = {
   view: "reader",
   libraryMode: true,
+  accountScope: "",
+  filters: {month:"",date_from:"",date_to:"",project:""},
   listKind: "conversations",
   drawerTab: "provenance",
   snapshots: [],
@@ -52,11 +54,17 @@ async function boot() {
     state.snapshots = Array.isArray(payload.items) ? payload.items : [];
     state.snapshotId = payload.default_snapshot_id ?? state.snapshots[0]?.id ?? null;
     state.snapshot = findSnapshot(state.snapshotId);
-    for (const snapshot of state.snapshots) {
-      const option = element("option", null, `${snapshot.captured_at.slice(0, 10)} · ${snapshot.source.identity_scope === "new-chatgpt-account" ? "新账号" : snapshot.source.identity_scope === "legacy-chatgpt-account" ? "旧账号" : snapshot.source.identity_scope}`);
-      option.value = String(snapshot.id);
-      dom.archiveScope.append(option);
+    const accountOptions=element('optgroup');accountOptions.label='账号 · 合并历史并去重';
+    for (const scope of new Set(state.snapshots.map(item=>item.source.identity_scope))) {
+      const option=element('option',null,accountName(scope));option.value='account:'+scope;accountOptions.append(option);
     }
+    dom.archiveScope.append(accountOptions);
+    const historical=element('optgroup');historical.label='历史快照 · 查看当时状态';
+    for (const snapshot of state.snapshots) {
+      const option=element('option',null,`${snapshot.captured_at.slice(0,10)} · ${accountName(snapshot.source.identity_scope)}`);
+      option.value=String(snapshot.id);historical.append(option);
+    }
+    dom.archiveScope.append(historical);
     renderSnapshotSummary();
 
     if (!state.snapshotId) {
@@ -108,6 +116,7 @@ function collectDom() {
   const ids = [
     "app", "sidebar", "close-sidebar", "show-reader", "show-groups", "show-analytics", "archive-scope",
     "search-form", "search-input", "search-guidance", "search-shortcut", "clear-search",
+    "conversation-filters", "filter-month", "filter-from", "filter-to", "filter-project", "project-label", "clear-filters",
     "list-summary", "retry-list", "conversation-list", "load-more", "list-loading",
     "open-snapshots", "snapshot-summary-title", "snapshot-summary-meta",
     "open-sidebar", "topbar-conversation-title", "topbar-meta", "theme-toggle", "drawer-toggle",
@@ -123,7 +132,24 @@ function collectDom() {
 }
 
 function bindEvents() {
-  dom.archiveScope.addEventListener("change", () => switchSnapshot(dom.archiveScope.value === "all" || dom.archiveScope.value.startsWith("pi/") ? dom.archiveScope.value : Number(dom.archiveScope.value)));
+  dom.archiveScope.addEventListener("change", () => switchSnapshot(dom.archiveScope.value === "all" || (dom.archiveScope.value.startsWith("pi/") || dom.archiveScope.value.startsWith("account:")) ? dom.archiveScope.value : Number(dom.archiveScope.value)));
+  for (const [control,key] of [[dom.filterMonth,'month'],[dom.filterFrom,'date_from'],[dom.filterTo,'date_to'],[dom.filterProject,'project']]) {
+    control.addEventListener('change',()=>{state.filters[key]=control.value;loadList({reset:true,autoSelect:true});});
+  }
+  dom.clearFilters.addEventListener('click',()=>{
+    state.filters={month:'',date_from:'',date_to:'',project:''};
+    for(const input of [dom.filterMonth,dom.filterFrom,dom.filterTo,dom.filterProject])input.value='';
+    loadList({reset:true,autoSelect:true});
+  });
+  dom.projectLabel.addEventListener('click',async()=>{
+    const project=state.filters.project;
+    if(!project || project==='__none__')return;
+    const current=state.projectFacets?.find(item=>item.id===project)?.name || '';
+    const label=window.prompt('为这个项目设置本地名称（留空恢复导出名称或项目编号）',current);
+    if(label===null)return;
+    try {await fetchJson('/api/project-label',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project_id:project,label})});await loadList({reset:true,autoSelect:false});}
+    catch(error){showToast(error.message);}
+  });
   dom.showReader.addEventListener("click", () => activateListKind("conversations"));
   dom.showGroups.addEventListener("click", () => activateListKind("groups"));
   dom.showAnalytics.addEventListener("click", () => showView("analytics"));
@@ -239,6 +265,7 @@ function showView(view) {
   dom.showGroups.setAttribute("aria-selected", String(groups));
   dom.showAnalytics.classList.toggle("is-active", analytics);
   dom.showAnalytics.setAttribute("aria-selected", String(analytics));
+  dom.conversationFilters.hidden = state.listKind !== "conversations" || String(state.snapshotId).startsWith("pi/");
   dom.drawerToggle.hidden = analytics;
   toggleSidebar(false);
 
@@ -292,6 +319,7 @@ async function applySearch(rawQuery) {
 
 function clearSearch() {
   dom.searchInput.value = "";
+  dom.searchGuidance.hidden = true;
   state.searchQuery = "__force_reset__";
   applySearch("");
   dom.searchInput.focus();
@@ -300,21 +328,23 @@ function clearSearch() {
 function updateSearchGuidance(rawQuery, serverGuidance = null, mode = null) {
   const query = rawQuery.trim();
   dom.searchGuidance.classList.remove("is-warning", "is-active");
+  if (!query.length) {
+    dom.searchGuidance.textContent = "";
+    dom.searchGuidance.hidden = true;
+    return;
+  }
+  dom.searchGuidance.hidden = false;
   if (serverGuidance) {
     dom.searchGuidance.textContent = serverGuidance;
     dom.searchGuidance.classList.add(mode === "literal_like" ? "is-warning" : "is-active");
   } else if (state.listKind === "groups") {
-    dom.searchGuidance.textContent = query.length
-      ? "群聊名称和消息正文将使用逐字匹配"
-      : "搜索范围仅限当前快照中的 ChatGPT group chat";
-    dom.searchGuidance.classList.toggle("is-active", query.length > 0);
-  } else if (query.length === 0) {
-    dom.searchGuidance.textContent = "1–2 个字符将使用逐字匹配；3 个以上使用全文索引";
+    dom.searchGuidance.textContent = "群聊逐字匹配";
+    dom.searchGuidance.classList.add("is-active");
   } else if (query.length <= 2) {
-    dom.searchGuidance.textContent = "短关键词将逐字匹配，范围较大时可能稍慢";
+    dom.searchGuidance.textContent = "短词逐字匹配";
     dom.searchGuidance.classList.add("is-warning");
   } else {
-    dom.searchGuidance.textContent = "使用本地全文索引搜索消息正文";
+    dom.searchGuidance.textContent = "全文索引匹配";
     dom.searchGuidance.classList.add("is-active");
   }
 }
@@ -357,29 +387,19 @@ async function loadList({ reset, autoSelect }) {
   }
 
   const searching = state.searchQuery.length > 0;
-  const url = state.libraryMode && state.listKind === "conversations"
-    ? withQuery(API.library, { q: state.searchQuery, limit: PAGE_SIZE, offset })
-    : state.listKind === "groups"
-    ? withQuery(API.groupThreads, {
-        q: state.searchQuery,
-        snapshot_id: state.snapshotId,
-        limit: PAGE_SIZE,
-        offset
-      })
-    : searching
-      ? withQuery(API.search, { q: state.searchQuery, snapshot_id: state.snapshotId, limit: PAGE_SIZE, offset })
-      : withQuery(API.conversations, { snapshot_id: state.snapshotId, limit: PAGE_SIZE, offset });
+  const url = state.listKind === "conversations"
+    ? withQuery(API.library, {q:state.searchQuery, limit:PAGE_SIZE,offset,
+        account:state.accountScope,snapshot_id:state.libraryMode?null:state.snapshotId,
+        ...state.filters,time_zone:Intl.DateTimeFormat().resolvedOptions().timeZone})
+    : withQuery(API.groupThreads,{q:state.searchQuery,snapshot_id:state.snapshotId,limit:PAGE_SIZE,offset});
 
   try {
     const payload = await fetchJson(url, { signal: controller.signal });
     if (controller !== state.listController) {
       return;
     }
-    const incoming = state.libraryMode || state.listKind === "groups"
-      ? normalizeConversationItems(payload.items)
-      : searching
-        ? normalizeSearchItems(payload.items)
-        : normalizeConversationItems(payload.items);
+    if(payload.facets)renderFilters(payload.facets);
+    const incoming = normalizeConversationItems(payload.items);
     state.listItems = reset ? incoming : state.listItems.concat(incoming);
     state.listTotal = Number(payload.pagination?.total ?? state.listItems.length);
     state.listNextOffset = payload.pagination?.next_offset ?? null;
@@ -457,11 +477,16 @@ async function selectConversation(identityKey, options = {}) {
       const target = [...dom.messageList.querySelectorAll("[data-message-identity-key]")]
         .find(item => item.dataset.messageIdentityKey === requestedMessage);
       if (!target && options.messageId) throw new Error("引用消息不在该快照的当前主线中，请核对来源链接。");
-      if (target) {
-      target.classList.add("is-citation-target");
-      target.tabIndex = -1;
-      target.focus({ preventScroll: true });
-      target.scrollIntoView({ block: "center", behavior: "auto" });
+      if (target && (options.messageId || dom.readerScroll.scrollTop === 0)) {
+        target.classList.add("is-citation-target");
+        target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        const readerBounds = dom.readerScroll.getBoundingClientRect();
+        const targetBounds = target.getBoundingClientRect();
+        dom.readerScroll.scrollTo({
+          top: dom.readerScroll.scrollTop + targetBounds.top - readerBounds.top - (readerBounds.height - targetBounds.height) / 2,
+          behavior: "auto",
+        });
       }
     }
     trackPosition(dom.readerScroll, state.conversation.current_branch);
@@ -476,11 +501,12 @@ async function switchSnapshot(snapshotId) {
   if (snapshotId === state.snapshotId && !state.libraryMode) {
     return;
   }
-  state.libraryMode = snapshotId === "all";
-  state.snapshotId = state.libraryMode ? state.snapshots[0].id : snapshotId;
+  state.accountScope = typeof snapshotId==='string' && snapshotId.startsWith('account:') ? snapshotId.slice(8) : '';
+  state.libraryMode = snapshotId === 'all' || !!state.accountScope;
+  state.snapshotId = state.libraryMode ? (state.snapshots.find(item=>!state.accountScope || item.source.identity_scope===state.accountScope)?.id ?? state.snapshots[0].id) : snapshotId;
   state.snapshot = findSnapshot(state.snapshotId);
   state.listKind = "conversations";
-  dom.archiveScope.value = state.libraryMode ? "all" : String(snapshotId);
+  dom.archiveScope.value = state.libraryMode ? (state.accountScope?"account:"+state.accountScope:"all") : String(snapshotId);
   state.activeIdentityKey = null;
   state.conversation = null;
   state.selectedNode = null;
@@ -539,6 +565,20 @@ function createListSkeleton() {
   return item;
 }
 
+function accountName(scope) {return scope==='new-chatgpt-account'?'新账号':scope==='legacy-chatgpt-account'?'旧账号':scope;}
+function renderFilters(facets) {
+  state.projectFacets=facets.projects || [];
+  dom.filterMonth.replaceChildren(element('option',null,'全部月份'));dom.filterMonth.firstChild.value='';
+  for(const month of facets.months || []) {const option=element('option',null,month.value);option.value=month.value;dom.filterMonth.append(option);}
+  if(state.filters.month && ![...dom.filterMonth.options].some(option=>option.value===state.filters.month)) {const option=element('option',null,state.filters.month);option.value=state.filters.month;dom.filterMonth.append(option);}
+  dom.filterMonth.value=state.filters.month;
+  dom.filterProject.replaceChildren();
+  for(const [value,label] of [['','全部项目'],['__none__','无项目归属'],...(facets.projects || []).map(item=>[item.id,item.name+' · '+accountName(item.identity_scope)])]) {const option=element('option',null,label);option.value=value;dom.filterProject.append(option);}
+  if(state.filters.project && ![...dom.filterProject.options].some(option=>option.value===state.filters.project)) {const option=element('option',null,'当前项目（无匹配）');option.value=state.filters.project;dom.filterProject.append(option);}
+  dom.filterProject.value=state.filters.project;
+  dom.projectLabel.disabled=!state.filters.project || state.filters.project==='__none__';
+}
+
 function renderList() {
   const items = state.listItems;
   dom.retryList.hidden = true;
@@ -546,10 +586,10 @@ function renderList() {
 
   if (items.length === 0) {
     renderListEmpty(
-      state.searchQuery
-        ? "没有匹配的消息"
+      state.searchQuery || Object.values(state.filters).some(Boolean)
+        ? "没有符合筛选的会话"
         : state.listKind === "groups" ? "这个快照没有群聊" : "这个快照没有会话",
-      state.searchQuery ? "换一个关键词，或减少关键词长度后再试。" : "尝试切换到其他快照。"
+      state.searchQuery || Object.values(state.filters).some(Boolean) ? "调整关键词、日期或项目，或清除筛选。" : "尝试切换到其他快照。"
     );
     return;
   }
@@ -565,7 +605,7 @@ function renderList() {
   }
 
   const noun = state.searchQuery
-    ? (state.libraryMode ? "个匹配会话" : "个匹配片段")
+    ? "个匹配会话"
     : state.listKind === "groups" ? "个群聊" : "条会话";
   dom.listSummary.textContent = `${formatNumber(items.length)} / ${formatNumber(state.listTotal)} ${noun}`;
   dom.loadMore.hidden = state.listNextOffset === null || state.listLoading;
@@ -717,6 +757,119 @@ function badge(text, tone = null) {
   return node;
 }
 
+function isThoughtNode(node) {
+  const message = node?.message;
+  if (!message) return false;
+  if (message.collapsed) return true;
+  if (message.content_type === "thoughts" || message.content_type === "reasoning_recap") return true;
+  if (message.content_label === "思考记录" || message.content_label === "思考摘要") return true;
+  const text = (message.text || "").trim();
+  if (text.startsWith("<details><summary>思考记录") || text.startsWith("<details><summary>思考过程")) return true;
+  return false;
+}
+
+function renderThoughtGroup(nodes, altByParent, alternatives) {
+  const container = element("article", "message message-thought-group");
+  const lastNode = nodes[nodes.length - 1];
+  container.dataset.nodeIdentityKey = lastNode.node_identity_key || "";
+  container.dataset.messageIdentityKey = lastNode.message?.identity_key || "";
+
+  const details = element("details", "thought-group-container");
+  const summary = element("summary", "thought-group-summary");
+
+  const left = element("div", "thought-group-summary-left");
+  const icon = svgIcon("brain");
+  icon.classList.add("thought-group-summary-icon");
+  left.append(icon);
+
+  const recapNode = nodes.find(n => n.message?.content_type === "reasoning_recap" || n.message?.content_label === "思考摘要");
+  let summaryText = `已深度思考（共 ${nodes.length} 步）`;
+  if (recapNode && recapNode.message?.text) {
+    const recapText = recapNode.message.text.trim();
+    summaryText = `已深度思考 · ${recapText}（共 ${nodes.length} 步）`;
+  } else if (nodes.length === 1) {
+    const firstLine = nodes[0].message?.text?.trim()?.split("\n")[0];
+    if (firstLine && firstLine.length < 24) {
+      summaryText = `深度思考 · ${firstLine}`;
+    }
+  }
+  left.append(element("span", "thought-group-summary-title", summaryText));
+
+  const arrow = svgIcon("chevron-right");
+  arrow.classList.add("thought-group-summary-arrow");
+  summary.append(left, arrow);
+  details.append(summary);
+
+  const content = element("div", "thought-group-content");
+  const timeline = element("div", "thought-group-timeline");
+
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    const msg = n.message;
+    const text = (msg.text || "").trim();
+    const lines = text.split("\n");
+    const title = lines[0] || msg.content_label || `步骤 ${i + 1}`;
+    const bodyText = lines.slice(1).join("\n").trim();
+
+    const card = element("div", "thought-step-card");
+    card.dataset.nodeIdentityKey = n.node_identity_key || "";
+    card.dataset.messageIdentityKey = msg.identity_key || "";
+
+    const dot = element("div", "thought-step-dot");
+    const header = element("div", "thought-step-header");
+    header.append(
+      element("span", "thought-step-index", `#${i + 1}`),
+      element("strong", "thought-step-title", title)
+    );
+    card.append(dot, header);
+
+    if (bodyText) {
+      const body = element("div", "thought-step-body markdown-body");
+      body.append(renderMarkdown(bodyText, {attachments: msg.attachments || []}));
+      card.append(body);
+    }
+    timeline.append(card);
+  }
+  content.append(timeline);
+
+  const footer = element("div", "thought-group-footer");
+  const copyBtn = element("button", "message-action");
+  copyBtn.type = "button";
+  copyBtn.append(svgIcon("copy"), element("span", null, "复制思考过程"));
+  copyBtn.addEventListener("click", () => {
+    const fullText = nodes.map((n, idx) => `[步骤 ${idx + 1}] ${(n.message?.text || "").trim()}`).join("\n\n");
+    copyText(fullText, "思考记录已全部复制");
+    copyBtn.replaceChildren(svgIcon("check"), element("span", null, "已复制"));
+    setTimeout(() => {
+      copyBtn.replaceChildren(svgIcon("copy"), element("span", null, "复制思考过程"));
+    }, 1800);
+  });
+  const sourceBtn = element("button", "message-action");
+  sourceBtn.type = "button";
+  sourceBtn.append(svgIcon("source"), element("span", null, "来源"));
+  sourceBtn.addEventListener("click", () => {
+    state.selectedNode = lastNode.node_identity_key;
+    setDrawerTab("provenance");
+    toggleDrawer(true);
+  });
+  footer.append(copyBtn, sourceBtn);
+  content.append(footer);
+
+  details.append(content);
+  container.append(details);
+
+  const fragment = document.createDocumentFragment();
+  fragment.append(container);
+
+  for (const n of nodes) {
+    const directAlternatives = altByParent.get(n.node_identity_key) || [];
+    if (directAlternatives.length > 0) {
+      fragment.append(renderAlternativeModule(n.node_identity_key, directAlternatives, alternatives));
+    }
+  }
+  return fragment;
+}
+
 function renderMessages(conversation) {
   dom.messageList.replaceChildren();
   const current = conversation.current_branch;
@@ -732,7 +885,21 @@ function renderMessages(conversation) {
     dom.messageList.append(renderAlternativeModule("会话根节点", rootAlternatives, alternatives));
   }
 
+  let thoughtRun = [];
+  const flushThoughts = () => {
+    if (thoughtRun.length > 0) {
+      dom.messageList.append(renderThoughtGroup(thoughtRun, altByParent, alternatives));
+      thoughtRun = [];
+    }
+  };
+
   for (const node of current) {
+    if (isThoughtNode(node)) {
+      thoughtRun.push(node);
+      continue;
+    }
+    flushThoughts();
+
     if (node.message) {
       dom.messageList.append(renderMessage(node));
     }
@@ -741,6 +908,7 @@ function renderMessages(conversation) {
       dom.messageList.append(renderAlternativeModule(node.node_identity_key, directAlternatives, alternatives));
     }
   }
+  flushThoughts();
 }
 
 function renderMessage(node) {
@@ -765,7 +933,7 @@ function renderMessage(node) {
 
   const text = messageText(message);
   const surface = element("div", "message-surface markdown-body");
-  surface.append(renderMarkdown(text || contentFallback(message)));
+  surface.append(renderMarkdown(text || contentFallback(message), {attachments: message.attachments || []}));
   body.append(surface);
 
   const attachments = Array.isArray(message.attachments) ? message.attachments : [];
@@ -774,11 +942,19 @@ function renderMessage(node) {
   }
 
   const actions = element("div", "message-actions");
-  const copy = element("button", "message-action", "复制");
+  const copy = element("button", "message-action");
   copy.type = "button";
-  copy.addEventListener("click", () => copyText(text, "消息内容已复制"));
-  const source = element("button", "message-action", "来源");
+  copy.append(svgIcon("copy"), element("span", null, "复制"));
+  copy.addEventListener("click", () => {
+    copyText(cleanCitationMarkers(text), "消息内容已复制");
+    copy.replaceChildren(svgIcon("check"), element("span", null, "已复制"));
+    setTimeout(() => {
+      copy.replaceChildren(svgIcon("copy"), element("span", null, "复制"));
+    }, 1800);
+  });
+  const source = element("button", "message-action");
   source.type = "button";
+  source.append(svgIcon("source"), element("span", null, "来源"));
   source.addEventListener("click", () => {
     state.selectedNode = node.node_identity_key;
     setDrawerTab("provenance");
@@ -1009,8 +1185,8 @@ function renderSnapshotSummary(error = null) {
     return;
   }
   if (state.libraryMode) {
-    dom.snapshotSummaryTitle.textContent = "全部会话";
-    dom.snapshotSummaryMeta.textContent = `${state.snapshots.length} 份导出 · 按会话保留最新版本`;
+    dom.snapshotSummaryTitle.textContent = state.accountScope ? accountName(state.accountScope)+" · 合并浏览" : "全部账号 · 合并浏览";
+    dom.snapshotSummaryMeta.textContent = `${state.snapshots.filter(item=>!state.accountScope || item.source.identity_scope===state.accountScope).length} 份快照 · 按会话保留最后观察版本`;
     return;
   }
   const snapshot = state.snapshot;
@@ -1614,4 +1790,45 @@ function element(tag, className = null, text = null) {
 
 function toCamel(value) {
   return value.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
+}
+
+export function svgIcon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("width", "13");
+  svg.setAttribute("height", "13");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+
+  const append = (tag, attrs) => {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    svg.append(el);
+  };
+
+  if (name === "copy") {
+    append("rect", { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" });
+    append("path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" });
+  } else if (name === "check") {
+    append("polyline", { points: "20 6 9 17 4 12" });
+  } else if (name === "source") {
+    append("circle", { cx: "12", cy: "12", r: "10" });
+    append("line", { x1: "12", y1: "16", x2: "12", y2: "12" });
+    append("line", { x1: "12", y1: "8", x2: "12.01", y2: "8" });
+  } else if (name === "edit") {
+    append("path", { d: "M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" });
+    append("path", { d: "M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" });
+  } else if (name === "bookmark") {
+    append("path", { d: "M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" });
+  } else if (name === "brain") {
+    append("path", { d: "M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-2.04z" });
+    append("path", { d: "M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-2.04z" });
+  } else if (name === "chevron-right") {
+    append("polyline", { points: "9 18 15 12 9 6" });
+  }
+  return svg;
 }

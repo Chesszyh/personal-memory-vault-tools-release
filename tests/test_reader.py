@@ -640,7 +640,7 @@ class ReaderHTTPTests(unittest.TestCase):
         response = urllib.request.urlopen(f"{self.base_url}{path}", timeout=5)
         return response.read(), response
 
-    def test_server_is_loopback_only_static_is_offline_and_apis_are_read_only(self) -> None:
+    def test_default_bind_is_loopback_static_is_offline_and_apis_are_read_only(self) -> None:
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
         html, response = self._get("/")
         self.assertIn(b"Archive Reader", html)
@@ -674,9 +674,12 @@ class ReaderHTTPTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 405)
         error.exception.close()
 
-    def test_non_loopback_binding_is_rejected(self) -> None:
-        with self.assertRaisesRegex(ReaderError, "127.0.0.1"):
-            create_reader_server(self.fixture.database_path, self.root, host="0.0.0.0", port=0)
+    def test_network_binding_requires_explicit_host(self) -> None:
+        server = create_reader_server(self.fixture.database_path, self.root, host="0.0.0.0", port=0)
+        self.addCleanup(server.server_close)
+        self.assertEqual(server.server_address[0], "0.0.0.0")
+        with self.assertRaisesRegex(ReaderError, "IPv4"):
+            create_reader_server(self.fixture.database_path, self.root, host="untrusted.invalid", port=0)
 
 
 if __name__ == "__main__":

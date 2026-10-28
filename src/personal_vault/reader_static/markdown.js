@@ -1,5 +1,6 @@
 import { marked } from "./vendor/marked.js";
 import katex from "./vendor/katex.js";
+import {componentStart, componentToken, renderComponent, decodeEntities, mediaNode, linkNode} from "./rich_components.js";
 
 marked.use({extensions: [
   {name:"mathBlock", level:"block", start:src=>src.search(/\$\$|\\\[/), tokenizer(src) {
@@ -18,12 +19,15 @@ function node(tag, text) {
   return result;
 }
 
-function tokensToDom(tokens) {
+function tokensToDom(tokens, context = {}) {
   const fragment = document.createDocumentFragment();
-  for (const token of tokens || []) {
+  for (let i = 0; i < (tokens || []).length; i++) {
+    const token = tokens[i];
     let item;
     switch (token.type) {
       case "space": continue;
+      case "richBlock":
+      case "richInline": fragment.append(renderComponent(token, renderMarkdown, context)); continue;
       case "mathBlock":
       case "mathInline": {
         const math = node(token.type === "mathBlock" ? "div" : "span");
@@ -63,7 +67,7 @@ function tokensToDom(tokens) {
             const checkbox = node("input"); checkbox.type = "checkbox";
             checkbox.checked = entry.checked; checkbox.disabled = true; li.append(checkbox);
           }
-          li.append(tokensToDom(entry.tokens)); item.append(li);
+          li.append(tokensToDom(entry.tokens, context)); item.append(li);
         }
         fragment.append(item); continue;
       }
@@ -73,7 +77,7 @@ function tokensToDom(tokens) {
         const addRow = (cells, tag) => {
           const row = node("tr");
           for (const cell of cells) {
-            const td = node(tag); td.append(tokensToDom(cell.tokens)); row.append(td);
+            const td = node(tag); td.append(tokensToDom(cell.tokens, context)); row.append(td);
           }
           return row;
         };
@@ -82,29 +86,38 @@ function tokensToDom(tokens) {
         table.append(head, body); wrapper.append(table); fragment.append(wrapper); continue;
       }
       case "link": {
-        item = node("a");
-        try {
-          const url = new URL(token.href);
-          if (["http:", "https:", "mailto:"].includes(url.protocol)) {
-            item.href = url.href; item.target = "_blank"; item.rel = "noreferrer noopener";
-          }
-        } catch { /* Non-web references remain readable text. */ }
-        break;
+        item = linkNode(token.href, '', context);
+        const label = item.tagName === 'A' ? item : item.querySelector('a');
+        label.replaceChildren(tokensToDom(token.tokens, context));
+        fragment.append(item); continue;
       }
-      case "image": fragment.append(node("span", token.text ? `[图片：${token.text}]` : "[图片]")); continue;
+      case "image": fragment.append(mediaNode(token.href, token.text, context)); continue;
+      case "html": fragment.append(document.createTextNode(token.raw || token.text || '')); continue;
       case "text":
-        fragment.append(token.tokens ? tokensToDom(token.tokens) : document.createTextNode(token.text || ""));
+        fragment.append(token.tokens ? tokensToDom(token.tokens, context) : document.createTextNode(decodeEntities(token.text || "")));
         continue;
       default:
         // Exported HTML is conversation text, never executable page markup.
         fragment.append(document.createTextNode(token.raw || token.text || "")); continue;
     }
-    item.append(tokensToDom(token.tokens));
+    item.append(tokensToDom(token.tokens, context));
     fragment.append(item);
   }
   return fragment;
 }
 
-export function renderMarkdown(text) {
-  return tokensToDom(marked.lexer(text, { ...marked.defaults, gfm: true, breaks: true }));
+marked.use({extensions: [
+  {name:'richBlock', level:'block', start:source=>componentStart(source,true), tokenizer(source) { return componentToken(source,true); }},
+  {name:'richInline', level:'inline', start:source=>componentStart(source), tokenizer(source) { return componentToken(source); }},
+]});
+
+export function cleanCitationMarkers(text) {
+  return String(text || "").replace(/\uE200(?:cite|filecite)\uE202[^\uE201]*\uE201/g, "");
+}
+
+export function renderMarkdown(text, context = {}, asInline = false) {
+  text = cleanCitationMarkers(text);
+  const options = {...marked.defaults, gfm:true, breaks:true};
+  const tokens = asInline ? marked.Lexer.lexInline(text || '', options) : marked.lexer(text || '', options);
+  return tokensToDom(tokens, context);
 }

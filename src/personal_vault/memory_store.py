@@ -15,9 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from .reader import ReaderError, connect_reader_database
+from .memory_lifecycle import SCHEMA as LIFECYCLE_SCHEMA, capture, record
+from .sqlite_migrations import backup_before_upgrade
 
 
-MEMORY_SCHEMA_VERSION = 2
+MEMORY_SCHEMA_VERSION = 3
 EXTRACTOR_VERSION = "explicit-user-statement-v1"
 _CANDIDATE_ID = re.compile(r"memc_[0-9a-f]{32}\Z")
 _KINDS = {
@@ -74,6 +76,7 @@ class ProfileExportResult:
     path: Path
     confirmed_count: int
     sha256: str
+    review_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,10 +127,18 @@ CREATE TABLE IF NOT EXISTS candidate_edits (
 """
 
 
+_EVIDENCE_SCHEMA = """
+CREATE TABLE candidate_evidence (
+ candidate_id TEXT PRIMARY KEY REFERENCES candidates(candidate_id),
+ source_kind TEXT NOT NULL, document_id TEXT, references_json TEXT NOT NULL);
+"""
+
+
 def _upgrade_memory_v1_to_v2(database: sqlite3.Connection) -> None:
     """Upgrade the one real on-disk v1 shape without rebuilding candidates."""
 
     with database:
+        database.execute("BEGIN IMMEDIATE")
         database.execute("ALTER TABLE candidates ADD COLUMN reviewed_statement TEXT")
         database.execute("ALTER TABLE candidates ADD COLUMN reviewed_at TEXT")
         database.execute(
@@ -139,7 +150,7 @@ def _upgrade_memory_v1_to_v2(database: sqlite3.Connection) -> None:
                  edited_at TEXT NOT NULL
                )"""
         )
-        database.execute(f"PRAGMA user_version = {MEMORY_SCHEMA_VERSION}")
+        database.execute("PRAGMA user_version = 2")
 
 
 def _connect_memory(path: Path) -> sqlite3.Connection:
@@ -149,19 +160,33 @@ def _connect_memory(path: Path) -> sqlite3.Connection:
     database = sqlite3.connect(path)
     database.row_factory = sqlite3.Row
     database.execute("PRAGMA foreign_keys = ON")
-    version = int(database.execute("PRAGMA user_version").fetchone()[0])
-    if version == 0 and not database.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
-    ).fetchone():
-        database.executescript(_SCHEMA)
-    elif version == 1:
-        _upgrade_memory_v1_to_v2(database)
-    elif version != MEMORY_SCHEMA_VERSION:
+    try:
+        version = int(database.execute("PRAGMA user_version").fetchone()[0])
+        empty = version == 0 and not database.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+        ).fetchone()
+        if empty:
+            database.executescript("BEGIN IMMEDIATE;" + _SCHEMA + LIFECYCLE_SCHEMA + _EVIDENCE_SCHEMA + "COMMIT;")
+        elif version in (1, 2):
+            backup_before_upgrade(database, path, version)
+            if version == 1:
+                _upgrade_memory_v1_to_v2(database)
+            database.executescript("BEGIN IMMEDIATE;" + LIFECYCLE_SCHEMA + _EVIDENCE_SCHEMA)
+            try:
+                ids = [row[0] for row in database.execute('SELECT candidate_id FROM candidates')]
+                if ids:
+                    record(database, ids, 'migration', actor='system')
+                database.execute(f"PRAGMA user_version = {MEMORY_SCHEMA_VERSION}")
+                database.commit()
+            except BaseException:
+                database.rollback()
+                raise
+        elif version != MEMORY_SCHEMA_VERSION:
+            raise MemoryStoreError(f"memory schema version {version} is unsupported; expected {MEMORY_SCHEMA_VERSION}")
+        return database
+    except BaseException:
         database.close()
-        raise MemoryStoreError(
-            f"memory schema version {version} is unsupported; expected {MEMORY_SCHEMA_VERSION}"
-        )
-    return database
+        raise
 
 
 def _normalize(value: str) -> str:
@@ -261,6 +286,7 @@ def scan_memory_candidates(
                 )
                 if cursor.rowcount:
                     inserted += 1
+                    record(memory, [candidate_id], "extract", actor="system")
                 else:
                     existing += 1
                     memory.execute(
@@ -309,11 +335,13 @@ def decide_memory_candidate(
     decided_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     try:
         with database:
+            database.execute("BEGIN IMMEDIATE")
             row = database.execute(
                 "SELECT status FROM candidates WHERE candidate_id = ?", (candidate_id,)
             ).fetchone()
             if row is None:
                 raise MemoryStoreError("memory candidate was not found")
+            before = capture(database, [candidate_id])
             prior = str(row["status"])
             database.execute(
                 "UPDATE candidates SET status = ? WHERE candidate_id = ?",
@@ -324,6 +352,7 @@ def decide_memory_candidate(
                 "VALUES (?, ?, ?, ?, ?)",
                 (candidate_id, prior, status, note, decided_at),
             )
+            record(database, [candidate_id], "decision", before)
     finally:
         database.close()
     return MemoryDecisionResult(candidate_id, prior, status, decided_at)
@@ -356,6 +385,7 @@ def decide_memory_candidates(
     decided_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     try:
         with database:
+            database.execute("BEGIN IMMEDIATE")
             prior_by_id: dict[str, str] = {}
             for candidate_id in unique_ids:
                 row = database.execute(
@@ -364,6 +394,7 @@ def decide_memory_candidates(
                 if row is None:
                     raise MemoryStoreError("one or more memory candidates were not found")
                 prior_by_id[candidate_id] = str(row["status"])
+            before = capture(database, unique_ids)
             for candidate_id in unique_ids:
                 database.execute(
                     "UPDATE candidates SET status = ? WHERE candidate_id = ?",
@@ -374,6 +405,7 @@ def decide_memory_candidates(
                     "VALUES (?, ?, ?, ?, ?)",
                     (candidate_id, prior_by_id[candidate_id], status, note, decided_at),
                 )
+            record(database, unique_ids, "decision", before)
     finally:
         database.close()
     return MemoryBatchDecisionResult(unique_ids, status, len(unique_ids), decided_at)
@@ -403,6 +435,7 @@ def edit_memory_candidate(
     reviewed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     try:
         with database:
+            database.execute("BEGIN IMMEDIATE")
             row = database.execute(
                 """SELECT statement, COALESCE(reviewed_statement, statement) AS effective_statement
                      FROM candidates WHERE candidate_id = ?""",
@@ -410,6 +443,7 @@ def edit_memory_candidate(
             ).fetchone()
             if row is None:
                 raise MemoryStoreError("memory candidate was not found")
+            before = capture(database, [candidate_id])
             original = str(row["statement"])
             prior = str(row["effective_statement"])
             stored = None if reviewed == original else reviewed
@@ -423,6 +457,7 @@ def edit_memory_candidate(
                     "VALUES (?, ?, ?, ?)",
                     (candidate_id, prior, reviewed, reviewed_at),
                 )
+                record(database, [candidate_id], "edit", before)
     finally:
         database.close()
     return MemoryEditResult(candidate_id, reviewed, reviewed != original, reviewed_at)
@@ -433,6 +468,11 @@ def export_confirmed_profile(
     vault_root: Path,
     output_path: Path | None = None,
     memory_database_path: Path | None = None,
+    current: bool = False,
+    as_of: str | None = None,
+    scope_type: str = "global",
+    scope_key: str | None = None,
+    known_at: str | None = None,
 ) -> ProfileExportResult:
     vault_root = Path(vault_root).expanduser().resolve(strict=True)
     memory_path = Path(
@@ -444,12 +484,21 @@ def export_confirmed_profile(
     database = _connect_memory(memory_path)
     try:
         rows = database.execute(
-            """SELECT *, COALESCE(reviewed_statement, statement) AS effective_statement
-                 FROM candidates WHERE status = 'confirmed'
-                 ORDER BY kind, candidate_id"""
+            """SELECT c.*, COALESCE(c.reviewed_statement, c.statement) AS effective_statement,
+                      COALESCE(e.source_kind, 'direct_statement') AS source_kind
+                 FROM candidates c LEFT JOIN candidate_evidence e USING(candidate_id)
+                 WHERE c.status = 'confirmed' ORDER BY c.kind, c.candidate_id"""
         ).fetchall()
     finally:
         database.close()
+    view = None
+    if current:
+        if memory_database_path is not None:
+            raise MemoryStoreError("current profile uses the vault memory database")
+        from .memory_lifecycle import current_profile
+        view = current_profile(vault_root=vault_root, as_of=as_of, scope_type=scope_type,
+                               scope_key=scope_key, known_at=known_at)
+        rows = [dict(row, effective_statement=row['statement']) for row in view['items']]
     labels = {"identity": "身份", "preference": "偏好", "boundary": "协作边界", "plan": "计划与当前状态"}
     lines = [
         "# 已确认个人资料",
@@ -457,6 +506,9 @@ def export_confirmed_profile(
         "> 仅包含已确认的候选。原话不等于永久事实；时间敏感内容应定期复审。",
         "",
     ]
+    if view is not None:
+        lines = ["# 当前适用个人资料", "", f"适用日期：{view['as_of']} · 作用域：{scope_type}{('/' + scope_key) if scope_key else ''}",
+                 "", f"待复审：{view['review_count']} 条。", ""]
     for kind in ("identity", "preference", "boundary", "plan"):
         selected = [row for row in rows if row["kind"] == kind]
         if not selected:
@@ -469,11 +521,15 @@ def export_confirmed_profile(
                     f"- {row['effective_statement']}",
                     f"  - candidate_id: `{row['candidate_id']}`",
                     f"  - source_ref: `{source_ref}`",
+                    f"  - source_kind: `{row['source_kind']}`",
                     "",
                 )
             )
     if not rows:
         lines.extend(("尚无已确认的记忆。", ""))
+    if view and view['needs_review']:
+        lines.extend(["## 待复审", ""])
+        lines.extend(f"- `{item['candidate_id']}`：{', '.join(item['review_reasons'])}" for item in view['needs_review'])
     payload = "\n".join(lines).encode("utf-8")
     output.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{output.name}.", dir=output.parent)
@@ -491,7 +547,7 @@ def export_confirmed_profile(
             pass
         Path(temporary_name).unlink(missing_ok=True)
         raise
-    return ProfileExportResult(output, len(rows), hashlib.sha256(payload).hexdigest())
+    return ProfileExportResult(output, len(rows), hashlib.sha256(payload).hexdigest(), view['review_count'] if view else 0)
 
 
 def export_memory_review_html(
@@ -508,7 +564,8 @@ def export_memory_review_html(
     database = _connect_memory(memory_path)
     try:
         rows = database.execute(
-            "SELECT * FROM candidates WHERE status='pending' ORDER BY kind,candidate_id"
+            "SELECT c.*, COALESCE(e.source_kind,'direct_statement') AS source_kind FROM candidates c "
+            "LEFT JOIN candidate_evidence e USING(candidate_id) WHERE c.status='pending' ORDER BY c.kind,c.candidate_id"
         ).fetchall()
     finally:
         database.close()
@@ -521,7 +578,7 @@ def export_memory_review_html(
         )
         cards.append(
             '<article class="candidate">'
-            f'<header><span>{html.escape(str(row["kind"]))}</span><code>{candidate_id}</code></header>'
+            f'<header><span>{html.escape(str(row["kind"]))} · {html.escape(str(row["source_kind"]))}</span><code>{candidate_id}</code></header>'
             f'<p>{html.escape(str(row["statement"]))}</p>'
             f'<footer><code>{source_ref}</code></footer>'
             '</article>'
@@ -534,7 +591,7 @@ def export_memory_review_html(
 <style>:root{{--bg:#f4f2eb;--ink:#17201f;--card:#fff;--line:#ced6d2;--muted:#65716e;--accent:#17623f}}*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,sans-serif}}main{{max-width:960px;margin:auto;padding:40px 20px}}h1{{font-size:42px}}.workbench{{padding:18px;border:1px solid var(--line);border-radius:14px;background:#e5f1e9}}.workbench a{{display:inline-block;margin-top:8px;padding:9px 14px;border-radius:9px;background:var(--accent);color:#fff;text-decoration:none;font-weight:700}}.candidate{{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin:14px 0}}header{{display:flex;justify-content:space-between;gap:12px;color:var(--muted)}}p{{white-space:pre-wrap}}footer{{color:var(--muted);overflow-wrap:anywhere}}code{{overflow-wrap:anywhere}}</style>
 </head><body><main><p>PERSONAL MEMORY VAULT</p><h1>待审核记忆候选</h1>
 <section class="workbench"><strong>这是只读便携快照</strong><p>真正的批量审核、上下文、改写和自动保存请使用本地交互工作台。</p><a href="http://127.0.0.1:8766/">打开交互式审核工作台</a></section>
-<p>共 {len(rows)} 条。这里展示的是用户原话候选，不是已经确认的事实。</p>
+<p>共 {len(rows)} 条。这里展示的是保留来源引用的待审核候选，不是已经确认的事实。</p>
 {''.join(cards)}</main></body></html>""".encode("utf-8")
     output.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{output.name}.", dir=output.parent)

@@ -49,6 +49,7 @@ def _memory_lines(rows: Iterable[Mapping[str, Any]]) -> list[str]:
             (
                 f"- {row['effective_statement']}",
                 f"  - status: confirmed",
+                f"  - evidence: {row.get('source_kind', 'direct_statement')}",
                 f"  - candidate_id: `{row['candidate_id']}`",
                 f"  - source_ref: `{row['source_snapshot_key']} / {row['source_message_identity_key']}`",
                 "",
@@ -105,7 +106,8 @@ def _tree_sha256(files: Mapping[str, bytes]) -> str:
 
 
 def build_chatgpt_migration_pack(
-    *, vault_root: Path, output_directory: Path
+    *, vault_root: Path, output_directory: Path, as_of: str | None = None,
+    scope_type: str = "global", scope_key: str | None = None
 ) -> MigrationPackResult:
     vault_root = Path(vault_root).expanduser().resolve(strict=True)
     output_directory = Path(output_directory).expanduser().resolve()
@@ -117,15 +119,16 @@ def build_chatgpt_migration_pack(
     except ReaderError as error:
         raise MigrationError(str(error)) from error
     try:
+        from .memory_store import _connect_memory
+        _connect_memory(memory_path).close()
         memory = _memory_database(memory_path)
     except (MemoryStoreError, ReaderError) as error:
         canonical.close()
         raise MigrationError(str(error)) from error
     try:
-        rows = memory.execute(
-            """SELECT *, COALESCE(reviewed_statement, statement) AS effective_statement
-                 FROM candidates WHERE status='confirmed' ORDER BY kind,candidate_id"""
-        ).fetchall()
+        from .memory_lifecycle import current_profile
+        view = current_profile(vault_root=vault_root, as_of=as_of, scope_type=scope_type, scope_key=scope_key)
+        rows = [dict(row, effective_statement=row['statement']) for row in view['items']]
         by_kind = {
             kind: [row for row in rows if row["kind"] == kind]
             for kind in ("identity", "preference", "boundary", "plan")
@@ -145,7 +148,7 @@ def build_chatgpt_migration_pack(
 """,
             "01_CORE_PROFILE.md": _document(
                 "核心资料",
-                "以下内容来自用户消息，并已由用户显式确认。",
+                "以下内容已确认，并在指定日期与作用域内适用；各条保留来源类型。",
                 by_kind["identity"],
             ),
             "02_INTERACTION_PREFERENCES.md": _document(
@@ -168,12 +171,18 @@ def build_chatgpt_migration_pack(
 5. 当资料不足时，请明确回答未知，不要使用旧助手的推测补全。
 """,
         }
+        files_text['06_REVIEW_REQUIRED.md'] = "# 待复审资料\n\n" + f"{view['review_count']} 条已确认记录尚不能作为当前画像。\n\n" + "\n".join(
+            f"- `{item['candidate_id']}`: {', '.join(item['review_reasons'])}" for item in view['needs_review'])
         files = {name: text.encode("utf-8") for name, text in files_text.items()}
         tree = _tree_sha256(files)
         manifest = {
             "schema": "pmv.provider-migration-pack.v1",
             "provider": "chatgpt",
             "confirmed_memories": len(rows),
+            "as_of": view["as_of"],
+            "scope_type": scope_type,
+            "scope_key": scope_key,
+            "review_count": view["review_count"],
             "tree_sha256": tree,
             "files": [
                 {

@@ -1,3 +1,5 @@
+import { svgIcon } from "./app.js";
+
 async function request(path, data) {
   const response = await fetch(path, data ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)} : {});
   const result = await response.json();
@@ -10,15 +12,27 @@ function field(form, label, tag="input") {
 }
 function dialog(title) {
   const modal=node("dialog"); modal.className="annotation-dialog";
+  const header=node("div"); header.className="dialog-header";
+  header.append(node("h2",title));
+  const close=node("button"); close.type="button"; close.className="dialog-close-btn";
+  close.setAttribute("aria-label", "关闭");
+  const closeSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  closeSvg.setAttribute("width", "16"); closeSvg.setAttribute("height", "16"); closeSvg.setAttribute("viewBox", "0 0 24 24");
+  closeSvg.setAttribute("fill", "none"); closeSvg.setAttribute("stroke", "currentColor"); closeSvg.setAttribute("stroke-width", "2");
+  const l1 = document.createElementNS("http://www.w3.org/2000/svg", "line"); l1.setAttribute("x1", "18"); l1.setAttribute("y1", "6"); l1.setAttribute("x2", "6"); l1.setAttribute("y2", "18");
+  const l2 = document.createElementNS("http://www.w3.org/2000/svg", "line"); l2.setAttribute("x1", "6"); l2.setAttribute("y1", "6"); l2.setAttribute("x2", "18"); l2.setAttribute("y2", "18");
+  closeSvg.append(l1, l2); close.append(closeSvg);
+  close.onclick=()=>modal.close();
+  header.append(close);
   const form=node("form"); const error=node("p"); error.setAttribute("role","status");
-  const close=node("button","关闭"); close.type="button"; close.onclick=()=>modal.close();
-  modal.append(node("h2",title),form,error,close); document.body.append(modal);
+  modal.append(header,form,error); document.body.append(modal);
   modal.addEventListener("close",()=>modal.remove()); modal.showModal();
   return {modal,form,error};
 }
 export function addMessageActions(actions, message, title) {
   if(!message.source_id) return;
-  const feedback=node("button","纠正"); feedback.type="button"; feedback.className="message-action";
+  const feedback=node("button"); feedback.type="button"; feedback.className="message-action";
+  feedback.append(svgIcon("edit"), node("span", "纠正"));
   feedback.onclick=async()=>{
     const {modal,form,error}=dialog("纠正这条来源");
     const action=field(form,"来源状态","select");
@@ -33,7 +47,9 @@ export function addMessageActions(actions, message, title) {
     const from=field(form,"适用开始日期"); from.type="date";
     const until=field(form,"适用结束日期"); until.type="date";
     const replacement=field(form,"替代消息 ID（可选）");
-    const save=node("button","保存纠正"); save.type="submit"; form.append(save);
+    const submitRow=node("div"); submitRow.className="dialog-actions";
+    const save=node("button","保存纠正"); save.type="submit"; save.className="primary-button"; submitRow.append(save);
+    form.append(submitRow);
     try {
       const history=await request("/api/feedback?message_id="+encodeURIComponent(message.identity_key));
       const latest=history.items.at(-1);
@@ -42,16 +58,19 @@ export function addMessageActions(actions, message, title) {
     form.onsubmit=async event=>{event.preventDefault();save.disabled=true;
       try {await request("/api/feedback",{message_id:message.identity_key,action:action.value,note:note.value,
         assertion_kind:kind.value,valid_from:from.value||null,valid_until:until.value||null,
-        replacement_message_id:replacement.value||null}); feedback.textContent="已纠正";modal.close();}
+        replacement_message_id:replacement.value||null}); feedback.replaceChildren(svgIcon("check"), node("span", "已纠正"));modal.close();}
       catch(e) {error.textContent=e.message;} finally {save.disabled=false;}
     };
   };
-  const bookmark=node("button","收藏");bookmark.type="button";bookmark.className="message-action";
+  const bookmark=node("button"); bookmark.type="button"; bookmark.className="message-action";
+  bookmark.append(svgIcon("bookmark"), node("span", "收藏"));
   bookmark.onclick=()=>{
     const {modal,form,error}=dialog("收藏到专题");
     const topic=field(form,"专题");const note=field(form,"备注","textarea");
-    const save=node("button","保存收藏");save.type="submit";form.append(save);
-    form.onsubmit=async event=>{event.preventDefault();try {await request("/api/bookmarks",{source_id:message.source_id,title,topic:topic.value,note:note.value});bookmark.textContent="已收藏";modal.close();}catch(e){error.textContent=e.message;}};
+    const submitRow=node("div"); submitRow.className="dialog-actions";
+    const save=node("button","保存收藏");save.type="submit";save.className="primary-button";submitRow.append(save);
+    form.append(submitRow);
+    form.onsubmit=async event=>{event.preventDefault();try {await request("/api/bookmarks",{source_id:message.source_id,title,topic:topic.value,note:note.value});bookmark.replaceChildren(svgIcon("check"), node("span", "已收藏"));modal.close();}catch(e){error.textContent=e.message;}};
   };
   actions.append(feedback,bookmark);
 }

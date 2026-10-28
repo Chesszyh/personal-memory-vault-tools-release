@@ -112,6 +112,10 @@ class RecallTests(unittest.TestCase):
             candidate_id = db.execute("SELECT candidate_id FROM candidates").fetchone()[0]
         decide_memory_candidate(vault_root=self.root, candidate_id=candidate_id, status="confirmed")
         edit_memory_candidate(vault_root=self.root, candidate_id=candidate_id, statement="回答直接。")
+        self.assertEqual(self.recall.profile()['review_count'], 1)
+        from personal_vault.memory_lifecycle import update_lifecycle
+        update_lifecycle(vault_root=self.root, candidate_id=candidate_id, scope_type='global',
+                         valid_from='2026-01-01', applicability='active')
         self.assertEqual(self.recall.profile()["items"][0]["statement"], "回答直接。")
 
 

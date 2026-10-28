@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>活动日报 · Personal Memory Vault</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/activities.css">
+  <script type="module" src="/static/activities.js"></script>
+</head>
+<body class="activity-page">
+  <div class="activity-shell">
+    <aside class="activity-sidebar">
+      <a class="activity-brand" href="/">Personal Memory Vault</a>
+      <nav aria-label="归档导航">
+        <a href="/">聊天归档</a>
+        <a href="/activities" aria-current="page">活动日报</a>
+      </nav>
+      <p class="activity-sidebar-note">记录、来源与记忆</p>
+    </aside>
+    <main class="activity-main">
+      <header class="activity-header">
+        <div><span class="activity-eyebrow">电脑使用历史</span><h1>活动日报</h1></div>
+        <button id="activity-theme" class="activity-button" type="button">切换主题</button>
+      </header>
+      <section class="activity-content" aria-label="活动记录">
+        <form id="activity-search" role="search">
+          <label class="sr-only" for="activity-query">搜索日报</label>
+          <input id="activity-query" name="q" type="search" maxlength="512" placeholder="搜索活动、项目或关键词" autocomplete="off">
+          <button class="activity-button activity-primary" type="submit">搜索</button>
+          <button id="activity-clear" class="activity-button" type="button" hidden>清除</button>
+        </form>
+        <p id="activity-status" role="status" aria-live="polite"></p>
+        <div id="activity-list" aria-busy="true"></div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

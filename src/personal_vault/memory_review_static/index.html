@@ -4,36 +4,61 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="referrer" content="no-referrer">
+    <meta name="color-scheme" content="light dark">
+    <link rel="icon" href="data:,">
     <title>记忆审核工作台</title>
     <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/lifecycle.js" defer></script>
     <script src="/static/app.js" defer></script>
   </head>
   <body>
     <div id="app" class="app-shell" data-screen-label="Memory Review Workbench">
-      <header class="topbar">
-        <div class="brand-lockup">
-          <span class="brand-mark" aria-hidden="true">M</span>
-          <div class="brand-copy">
-            <strong>记忆审核工作台</strong>
-            <small>PERSONAL MEMORY VAULT</small>
+      <header class="topbar-composite">
+        <div class="topbar-main">
+          <div class="brand-lockup">
+            <span class="brand-mark" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2a8 8 0 0 0-8 8c0 3.3 2 6 5 7.4V20a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2v-2.6c3-1.4 5-4.1 5-7.4a8 8 0 0 0-8-8z"></path>
+                <path d="M9 10h6"></path><path d="M12 7v6"></path>
+              </svg>
+            </span>
+            <div class="brand-copy">
+              <strong>记忆审核工作台</strong>
+              <small>PERSONAL MEMORY VAULT</small>
+            </div>
+          </div>
+          <div class="topbar-actions">
+            <span id="save-state" class="save-state"><span class="save-dot"></span>自动保存</span>
+            <button id="keyboard-help-toggle" class="quiet-button" type="button" title="查看键盘快捷键">
+              <kbd>?</kbd><span>快捷键</span>
+            </button>
+            <button id="help-toggle" class="quiet-button" type="button">判断指南</button>
+            <button id="theme-toggle" class="icon-button" type="button" aria-label="切换深浅主题" title="切换深浅主题">
+              <svg class="sun-moon-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="5"></circle>
+                <line x1="12" y1="1" x2="12" y2="3"></line>
+                <line x1="12" y1="21" x2="12" y2="23"></line>
+                <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+                <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+                <line x1="1" y1="12" x2="3" y2="12"></line>
+                <line x1="21" y1="12" x2="23" y2="12"></line>
+                <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+                <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+              </svg>
+            </button>
+            <button id="rebuild-button" class="primary-button compact" type="button">重建画像与迁移包</button>
           </div>
         </div>
-        <div class="topbar-actions">
-          <span id="save-state" class="save-state"><span class="save-dot"></span>所有更改自动保存</span>
-          <button id="help-toggle" class="quiet-button" type="button">判断指南</button>
-          <button id="theme-toggle" class="icon-button" type="button" aria-label="切换深浅主题" title="切换深浅主题">◐</button>
-          <button id="rebuild-button" class="primary-button" type="button">重建画像与迁移包</button>
+
+        <div class="topbar-progress-row" aria-label="审核进度">
+          <div class="progress-copy">
+            <strong id="progress-label">正在读取候选…</strong>
+            <span id="progress-detail">从本地 memory.sqlite 读取</span>
+          </div>
+          <div class="progress-track-mini"><span id="progress-fill"></span></div>
+          <div id="status-counts" class="status-counts status-counts-clickable"></div>
         </div>
       </header>
-
-      <section class="progress-strip" aria-label="审核进度">
-        <div class="progress-copy">
-          <strong id="progress-label">正在加载候选…</strong>
-          <span id="progress-detail">从本地 memory.sqlite 读取</span>
-        </div>
-        <div class="progress-track"><span id="progress-fill"></span></div>
-        <div id="status-counts" class="status-counts"></div>
-      </section>
 
       <div class="workspace">
         <aside class="filter-rail" aria-label="筛选器">
@@ -42,10 +67,18 @@
             <select id="batch-select"></select>
           </section>
 
-          <label class="search-field">
-            <span>搜索候选</span>
-            <input id="search-input" type="search" placeholder="关键词或 candidate ID" autocomplete="off">
-          </label>
+          <section class="filter-section">
+            <label class="select-label" for="search-input">搜索候选</label>
+            <div class="search-wrap">
+              <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+              <input id="search-input" type="search" placeholder="关键词或 ID..." autocomplete="off">
+              <kbd id="search-shortcut" class="search-shortcut" aria-hidden="true">/</kbd>
+              <button id="clear-search" class="clear-search-btn" type="button" aria-label="清空搜索" hidden>×</button>
+            </div>
+          </section>
 
           <section class="filter-section">
             <h2>审核状态</h2>
@@ -80,13 +113,13 @@
           </section>
           <section class="rail-note">
             <strong>候选不等于事实</strong>
-            <p>正则只是找到值得看一眼的用户原话。确认前，请先看上下文并把原话改成可独立理解的一条记忆。</p>
+            <p>候选可能来自用户历史原话或活动日报。确认前核对来源类型与证据，再记录适用范围与有效期。</p>
           </section>
         </aside>
 
         <main class="candidate-pane">
           <div class="list-toolbar">
-            <label class="select-all"><input id="select-all" type="checkbox"><span>选择当前结果</span></label>
+            <label class="select-all"><input id="select-all" type="checkbox"><span>全选当前结果</span></label>
             <span id="result-count" class="result-count"></span>
             <button id="clear-selection" class="text-button" type="button">清空选择</button>
           </div>
@@ -105,7 +138,12 @@
                 <p id="detail-eyebrow" class="eyebrow"></p>
                 <h1 id="detail-title"></h1>
               </div>
-              <button id="detail-close" class="icon-button detail-close" type="button" aria-label="关闭详情">×</button>
+              <button id="detail-close" class="icon-button detail-close" type="button" aria-label="关闭详情">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="18" y1="6" x2="6" y2="18"></line>
+                  <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+              </button>
             </header>
 
             <section class="editor-section">
@@ -113,16 +151,23 @@
                 <div><strong>确认后保存的记忆</strong><small>编辑不会覆盖原始证据</small></div>
                 <span id="editor-state" class="editor-state">已保存</span>
               </div>
-              <textarea id="statement-editor" rows="6" maxlength="4000"></textarea>
+              <textarea id="statement-editor" rows="5" maxlength="4000"></textarea>
               <div class="editor-footer">
                 <span id="character-count"></span>
-                <button id="restore-original" class="quiet-button" type="button">恢复原话</button>
+                <button id="restore-original" class="quiet-button compact" type="button">恢复原始表述</button>
                 <button id="save-edit" class="primary-button compact" type="button">保存表述</button>
               </div>
               <details class="original-disclosure">
-                <summary>查看提取器命中的完整原话</summary>
+                <summary>查看来源中的原始表述</summary>
                 <p id="original-statement"></p>
               </details>
+            </section>
+
+            <section class="context-section">
+              <div class="section-heading">
+                <div><strong>适用范围与生命周期</strong><small>定义生效时间与作用域</small></div>
+              </div>
+              <div id="lifecycle-controls"></div>
             </section>
 
             <section class="context-section">
@@ -147,9 +192,15 @@
             </section>
 
             <div class="detail-actions">
-              <button class="decision-button reject" type="button" data-detail-status="rejected">拒绝</button>
-              <button class="decision-button pending" type="button" data-detail-status="pending">暂缓</button>
-              <button class="decision-button confirm" type="button" data-detail-status="confirmed">接受并确认</button>
+              <button class="decision-button reject" type="button" data-detail-status="rejected">
+                拒绝 <kbd class="btn-kbd">R</kbd>
+              </button>
+              <button class="decision-button pending" type="button" data-detail-status="pending">
+                暂缓 <kbd class="btn-kbd">P</kbd>
+              </button>
+              <button class="decision-button confirm" type="button" data-detail-status="confirmed">
+                接受并确认 <kbd class="btn-kbd">C</kbd>
+              </button>
             </div>
           </div>
         </aside>
@@ -164,22 +215,104 @@
       </div>
 
       <aside id="help-drawer" class="help-drawer" aria-hidden="true">
-        <header><div><p class="eyebrow">REVIEW GUIDE</p><h2>接受还是拒绝？</h2></div><button id="help-close" class="icon-button" type="button">×</button></header>
+        <header>
+          <div>
+            <p class="eyebrow">REVIEW GUIDE</p>
+            <h2>接受还是拒绝？</h2>
+          </div>
+          <button id="help-close" class="icon-button" type="button" aria-label="关闭指南">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </header>
         <div class="help-scroll">
-          <section class="guide-block accept-guide"><h3>接受</h3><ul><li>确实是你本人直接表达，而不是引用、例子或转述。</li><li>未来回答仍可能用得上，且表述脱离原会话也能理解。</li><li>一条候选只保留一个事实、偏好、边界或仍有效计划。</li><li>必要时先编辑，再接受；原始消息会继续保留作证据。</li></ul></section>
-          <section class="guide-block reject-guide"><h3>拒绝</h3><ul><li>只是单次任务指令，如“不要解释，直接改这个文件”。</li><li>正则误命中、引用他人的话、问题假设或提示词模板。</li><li>已经过期、已经完成、被后续陈述推翻，或并非关于你。</li><li>原话混合很多内容，无法提炼成一条准确记忆。</li></ul></section>
-          <section class="guide-block pending-guide"><h3>暂缓</h3><ul><li>需要更多上下文才能判断。</li><li>与另一条候选可能冲突，但尚未决定当前状态。</li><li>时间敏感计划的有效性需要你稍后确认。</li></ul></section>
-          <section class="kind-guide"><h3>四种候选</h3><dl><div><dt>身份</dt><dd>姓名、职业、专业等相对稳定资料。</dd></div><div><dt>偏好</dt><dd>语言、格式、工具和协作风格。</dd></div><div><dt>边界</dt><dd>跨会话也应遵守的“不要/禁止/无需”。</dd></div><div><dt>计划</dt><dd>正在进行或准备做的事情，最容易过期。</dd></div></dl></section>
+          <section class="guide-block accept-guide">
+            <h3>接受</h3>
+            <ul>
+              <li>证据类型与表述一致，能区分用户原话、活动观察与模型总结。</li>
+              <li>未来回答仍可能用得上，且表述脱离原会话也能独立理解。</li>
+              <li>一条候选只保留一个陈述，并为计划记录适用时间。</li>
+              <li>必要时先编辑，再接受；原始消息会继续保留作证据。</li>
+            </ul>
+          </section>
+          <section class="guide-block reject-guide">
+            <h3>拒绝</h3>
+            <ul>
+              <li>只是单次任务指令，如“不要解释，直接改这个文件”。</li>
+              <li>正则误命中、引用他人的话、问题假设或提示词模板。</li>
+              <li>并非关于你，或证据不支持该陈述。真实但已结束的计划可确认后记录结束日期。</li>
+              <li>原话混合很多内容，无法提炼成一条准确记忆。</li>
+            </ul>
+          </section>
+          <section class="guide-block pending-guide">
+            <h3>暂缓</h3>
+            <ul>
+              <li>需要更多上下文才能判断。</li>
+              <li>与另一条候选可能冲突，但尚未决定当前状态。</li>
+              <li>时间敏感计划的有效性需要稍后确认。</li>
+            </ul>
+          </section>
+          <section class="kind-guide">
+            <h3>四种候选</h3>
+            <dl>
+              <div><dt>身份</dt><dd>姓名、职业、专业等相对稳定资料。</dd></div>
+              <div><dt>偏好</dt><dd>语言、格式、工具和协作风格。</dd></div>
+              <div><dt>边界</dt><dd>跨会话也应遵守的“不要/禁止/无需”。</dd></div>
+              <div><dt>计划</dt><dd>正在进行或准备做的事情，最容易过期。</dd></div>
+            </dl>
+          </section>
         </div>
       </aside>
-      <button id="drawer-backdrop" class="drawer-backdrop" type="button" tabindex="-1" aria-label="关闭判断指南"></button>
+
+      <div id="keyboard-modal" class="modal-backdrop" hidden>
+        <section class="modal" role="dialog" aria-modal="true" aria-labelledby="keyboard-title">
+          <p class="eyebrow">SHORTCUTS</p>
+          <h2 id="keyboard-title">键盘快捷键</h2>
+          <p>在非输入焦点时可用，大幅提升高通量审核效率：</p>
+          <dl class="shortcut-grid">
+            <dt><kbd>J</kbd> / <kbd>↓</kbd></dt><dd>切换至下一条候选</dd>
+            <dt><kbd>K</kbd> / <kbd>↑</kbd></dt><dd>切换至上一条候选</dd>
+            <dt><kbd>C</kbd></dt><dd>接受并确认当前候选</dd>
+            <dt><kbd>R</kbd></dt><dd>拒绝当前候选</dd>
+            <dt><kbd>P</kbd></dt><dd>暂缓当前候选</dd>
+            <dt><kbd>E</kbd></dt><dd>聚焦编辑当前记忆表述</dd>
+            <dt><kbd>X</kbd></dt><dd>勾选 / 取消勾选当前候选</dd>
+            <dt><kbd>/</kbd></dt><dd>聚焦搜索框</dd>
+            <dt><kbd>?</kbd></dt><dd>打开 / 关闭本快捷键说明</dd>
+            <dt><kbd>Esc</kbd></dt><dd>退出编辑焦点或关闭弹窗</dd>
+          </dl>
+          <div class="modal-actions">
+            <button id="keyboard-close" class="primary-button compact" type="button">知道了</button>
+          </div>
+        </section>
+      </div>
+
+      <button id="drawer-backdrop" class="drawer-backdrop" type="button" tabindex="-1" aria-label="关闭抽屉"></button>
       <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
       <div id="rebuild-modal" class="modal-backdrop" hidden>
         <section class="modal" role="dialog" aria-modal="true" aria-labelledby="rebuild-title">
-          <p class="eyebrow">CONFIRMED ONLY</p><h2 id="rebuild-title">重建画像与迁移包</h2>
-          <p>只会使用当前状态为“已确认”的候选；被拒绝和待定的条目不会进入输出。</p>
+          <p class="eyebrow">CONFIRMED ONLY</p>
+          <h2 id="rebuild-title">重建画像与迁移包</h2>
+          <p>使用在指定日期和作用域内适用的确认记忆；未知有效期或未解决冲突列入待复审。</p>
+          <label>适用日期 <input id="profile-date" type="date"></label>
+          <label>作用域
+            <select id="profile-scope">
+              <option value="global">全局</option>
+              <option value="project">项目</option>
+              <option value="relationship">关系</option>
+              <option value="device">设备</option>
+              <option value="conversation">会话</option>
+            </select>
+          </label>
+          <label>作用域名称 <input id="profile-scope-key"></label>
           <div id="rebuild-result" class="rebuild-result" hidden></div>
-          <div class="modal-actions"><button id="rebuild-cancel" class="quiet-button" type="button">取消</button><button id="rebuild-confirm" class="primary-button" type="button">开始重建</button></div>
+          <div class="modal-actions">
+            <button id="rebuild-cancel" class="quiet-button" type="button">取消</button>
+            <button id="rebuild-confirm" class="primary-button" type="button">开始重建</button>
+          </div>
         </section>
       </div>
     </div>

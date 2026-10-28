@@ -114,7 +114,7 @@ class MemoryStoreTests(unittest.TestCase):
         database.close()
         self.assertEqual(stored_original, original)
         self.assertEqual(reviewed, "我希望回答更直接。")
-        self.assertEqual(version, 2)
+        self.assertEqual(version, 3)
         profile = export_confirmed_profile(vault_root=self.vault)
         rendered = profile.path.read_text(encoding="utf-8")
         self.assertIn("我希望回答更直接。", rendered)

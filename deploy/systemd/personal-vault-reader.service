@@ -1,0 +1,15 @@
+[Unit]
+Description=Personal Memory Vault reader
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/personal-memory-vault-tools
+Environment=PYTHONPATH=%h/Projects/personal-memory-vault-tools/src
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m personal_vault read serve %h/.local/share/personal-memory-vault --port 8779
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -7,7 +7,10 @@
 | 功能 | 主要模块 | 使用文档 |
 |---|---|---|
 | 导入与增量更新 | `chatgpt_export.py`、`workflow.py`、`update_export.py` | [导入与工作台](docs/local-workbench.md) |
-| 阅读与导出 | `reader.py`、`reader_static/`、`export_archive.py` | [README](README.md) |
+| 阅读与导出 | `reader.py`、`reader_library.py`、`reader_content.py`、`reader_static/`、`export_archive.py` | [会话浏览](docs/reader-browsing.md)、[渲染](docs/reader-rendering.md) |
+| 记忆审核与生命周期 | `memory_review.py`、`memory_review_static/`、`memory_store.py`、`memory_lifecycle.py` | [审核工作台](docs/memory-review.md)、[生命周期](docs/memory-lifecycle.md) |
+| CUH 活动导入 | `activities.py` | [CUH 导入](docs/cuh-import.md) |
+| 常驻部署 | `deploy/systemd/` | [部署说明](docs/self-hosting.md) |
 | 关键词与来源上下文 | `recall.py` | [Pi 检索](docs/pi-recall.md) |
 | 本地语义检索 | `semantic.py` | [语义环境](docs/pi-recall.md#本地语义检索) |
 | 纠错、时间与画像 | `annotations.py`、`profile.py`、`memory_store.py` | [Pi 检索](docs/pi-recall.md) |

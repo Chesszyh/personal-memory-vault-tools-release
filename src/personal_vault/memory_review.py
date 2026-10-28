@@ -12,10 +12,14 @@ import urllib.parse
 from collections import Counter
 from datetime import UTC, datetime
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .local_http import LocalRequestHandler, validate_bind_host
+from .memory_lifecycle import (LifecycleError, capture, current_profile, memory_history,
+                               update_lifecycle, relate_memories, undo_lifecycle)
+from .activities import ActivityError, list_activities, activity_evidence
 from .memory_store import (
     MemoryStoreError,
     _connect_memory,
@@ -31,6 +35,7 @@ STATIC_ROOT = Path(__file__).with_name("memory_review_static")
 _STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/static/lifecycle.js": ("lifecycle.js", "text/javascript; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/static/styles.css": ("styles.css", "text/css; charset=utf-8"),
 }
@@ -207,6 +212,8 @@ class MemoryReviewRepository:
                 f"SELECT * FROM candidates{where} ORDER BY {order} LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()
+            metadata = capture(memory, [row['candidate_id'] for row in rows])
+            evidence = {row['candidate_id']: dict(row) for row in memory.execute('SELECT * FROM candidate_evidence')}
             status_counts = {
                 str(row["status"]): int(row["count"])
                 for row in memory.execute(
@@ -239,12 +246,13 @@ class MemoryReviewRepository:
         titles = self._conversation_titles(rows)
         return {
             "items": [
-                _candidate_payload(
+                dict(_candidate_payload(
                     row,
                     titles.get(
                         (int(row["source_snapshot_id"]), str(row["source_conversation_identity_key"]))
                     ),
-                )
+                ), lifecycle=metadata[row['candidate_id']]['lifecycle'],
+                   source_kind=evidence.get(row['candidate_id'], {}).get('source_kind', 'direct_statement'))
                 for row in rows
             ],
             "pagination": {"total": total, "limit": limit, "offset": offset},
@@ -293,6 +301,8 @@ class MemoryReviewRepository:
                     code="candidate_not_found",
                     status=HTTPStatus.NOT_FOUND,
                 )
+            metadata = capture(memory, [candidate_id])[candidate_id]['lifecycle']
+            evidence_row = memory.execute('SELECT * FROM candidate_evidence WHERE candidate_id=?', (candidate_id,)).fetchone()
             decisions = [dict(item) for item in memory.execute(
                 """SELECT prior_status, status, note, decided_at FROM decisions
                      WHERE candidate_id=? ORDER BY id DESC LIMIT 12""",
@@ -305,9 +315,20 @@ class MemoryReviewRepository:
         finally:
             memory.close()
         context = self._source_context(row)
+        evidence = json.loads(evidence_row['references_json']) if evidence_row else None
+        if evidence:
+            items = list_activities(vault_root=self.vault_root, document_id=evidence['document_id'], version_id=evidence['version_id'])['items']
+            if items:
+                activity = items[0]
+                context = dict(conversation_title=activity['report']['title'], source_available=True,
+                    messages=[dict(role=activity['source_kind'], content=activity['report']['body'], create_time=None, is_source=True)],
+                    evidence=[activity_evidence(vault_root=self.vault_root, document_id=activity['id'],
+                        version_id=activity['version_id'], reference_index=index) for index in range(len(activity['evidence']))])
         related = self._related_candidates(row, related_rows)
         return {
-            "candidate": _candidate_payload(row, context.get("conversation_title")),
+            "candidate": dict(_candidate_payload(row, context.get("conversation_title")), lifecycle=metadata,
+                              source_kind=evidence_row['source_kind'] if evidence_row else 'direct_statement'),
+            "lifecycle_history": memory_history(vault_root=self.vault_root, candidate_id=candidate_id)['items'],
             "context": context,
             "related": related,
             "decisions": decisions,
@@ -412,17 +433,17 @@ class MemoryReviewRepository:
     @staticmethod
     def _guidance(kind: str) -> dict[str, list[str]]:
         accept = [
-            "确实是你本人直接表达的内容，而不是引用、示例或转述。",
+            "来源类型与陈述一致：用户原话、活动观察和模型总结应分别判断。",
             "改写后能脱离原会话独立理解，没有把几个不同事实揉成一条。",
-            "未来回答仍可能用得上；若是计划，至少目前仍在进行。",
+            "未来回答或历史回溯可能用得上；计划应记录适用日期和结束状态。",
         ]
         reject = [
             "只是对当时那一次回答的临时要求、提示词片段或正则误命中。",
-            "内容已经不成立、不是关于你，或需要猜测上下文才能解释。",
+            "不是关于你，或证据不足以支持这条陈述。",
             "整条消息太杂且无法编辑成一条准确、可追溯的记忆。",
         ]
         if kind == "plan":
-            accept.append("计划或当前状态仍未结束；已完成/放弃的计划应拒绝或继续待定。")
+            accept.append("确认历史计划后，用有效期记录完成或取消时间；不要把已结束的计划当作当前状态。")
         if kind == "boundary":
             accept.append("这是一条可跨会话复用的协作边界，而非单次任务约束。")
         return {"accept": accept, "reject": reject}
@@ -462,9 +483,9 @@ class MemoryReviewRepository:
             "reviewed_at": result.reviewed_at,
         }
 
-    def rebuild(self) -> dict[str, Any]:
+    def rebuild(self, *, as_of=None, scope_type="global", scope_key=None) -> dict[str, Any]:
         try:
-            profile = export_confirmed_profile(vault_root=self.vault_root)
+            profile = export_confirmed_profile(vault_root=self.vault_root, current=True, as_of=as_of, scope_type=scope_type, scope_key=scope_key)
             stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
             base = self.vault_root / "migration" / "chatgpt" / f"reviewed-{stamp}"
             output = base
@@ -473,13 +494,14 @@ class MemoryReviewRepository:
                 output = base.with_name(f"{base.name}-{suffix}")
                 suffix += 1
             migration = build_chatgpt_migration_pack(
-                vault_root=self.vault_root, output_directory=output
+                vault_root=self.vault_root, output_directory=output, as_of=as_of, scope_type=scope_type, scope_key=scope_key
             )
-        except (MemoryStoreError, MigrationError) as error:
+        except (MemoryStoreError, MigrationError, LifecycleError) as error:
             raise MemoryReviewError(str(error), code="rebuild_failed") from error
         return {
             "profile_path": str(profile.path),
             "confirmed_count": profile.confirmed_count,
+            "review_count": profile.review_count,
             "migration_path": str(migration.root),
             "migration_files": migration.file_count,
         }
@@ -499,8 +521,10 @@ class _MemoryReviewHTTPServer(ThreadingHTTPServer):
 def create_memory_review_server(
     vault_root: Path, *, host: str = "127.0.0.1", port: int = 0
 ) -> ThreadingHTTPServer:
-    if host != "127.0.0.1":
-        raise MemoryReviewError("memory review may only bind to 127.0.0.1", code="unsafe_bind")
+    try:
+        host = validate_bind_host(host)
+    except ValueError as error:
+        raise MemoryReviewError(str(error), code="invalid_host") from error
     try:
         numeric_port = int(port)
     except (TypeError, ValueError) as error:
@@ -521,13 +545,19 @@ def create_memory_review_server(
         raise MemoryReviewError("the local review port could not be opened", code="bind_failed") from error
 
 
-class _MemoryReviewRequestHandler(BaseHTTPRequestHandler):
+class _MemoryReviewRequestHandler(LocalRequestHandler):
     protocol_version = "HTTP/1.1"
     review_repository: MemoryReviewRepository
 
     def do_GET(self) -> None:  # noqa: N802
         try:
             parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path == '/api/profile':
+                query = urllib.parse.parse_qs(parsed.query)
+                self._send_json(current_profile(vault_root=self.review_repository.vault_root,
+                    as_of=_query_text(query, 'as_of'), scope_type=_query_text(query, 'scope_type') or 'global',
+                    scope_key=_query_text(query, 'scope_key'), known_at=_query_text(query, 'known_at')))
+                return
             if parsed.path in _STATIC_FILES:
                 self._serve_static(parsed.path)
                 return
@@ -560,6 +590,8 @@ class _MemoryReviewRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(self.review_repository.get_candidate(candidate_id))
                 return
             raise MemoryReviewError("local review route was not found", code="not_found", status=HTTPStatus.NOT_FOUND)
+        except (LifecycleError, ActivityError, ValueError, TypeError) as error:
+            self._send_error(MemoryReviewError(str(error) if isinstance(error, (LifecycleError, ActivityError)) else 'invalid request payload', code='invalid_request'))
         except MemoryReviewError as error:
             self._send_error(error)
         except (BrokenPipeError, ConnectionResetError):
@@ -571,6 +603,10 @@ class _MemoryReviewRequestHandler(BaseHTTPRequestHandler):
         try:
             parsed = urllib.parse.urlsplit(self.path)
             payload = self._read_json()
+            if parsed.path in ('/api/lifecycle', '/api/relations', '/api/undo'):
+                handlers = {'/api/lifecycle': update_lifecycle, '/api/relations': relate_memories, '/api/undo': undo_lifecycle}
+                self._send_json(handlers[parsed.path](vault_root=self.review_repository.vault_root, **payload))
+                return
             if parsed.path == "/api/decisions":
                 candidate_ids = payload.get("candidate_ids")
                 if not isinstance(candidate_ids, list) or not all(isinstance(value, str) for value in candidate_ids):
@@ -591,9 +627,11 @@ class _MemoryReviewRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(self.review_repository.edit(candidate_id, statement))
                 return
             if parsed.path == "/api/rebuild":
-                self._send_json(self.review_repository.rebuild())
+                self._send_json(self.review_repository.rebuild(**payload))
                 return
             raise MemoryReviewError("local review route was not found", code="not_found", status=HTTPStatus.NOT_FOUND)
+        except (LifecycleError, ActivityError, ValueError, TypeError) as error:
+            self._send_error(MemoryReviewError(str(error) if isinstance(error, (LifecycleError, ActivityError)) else 'invalid request payload', code='invalid_request'))
         except MemoryReviewError as error:
             self._send_error(error)
         except (BrokenPipeError, ConnectionResetError):

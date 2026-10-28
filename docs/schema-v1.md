@@ -6,7 +6,8 @@ the database initializer sets `PRAGMA user_version = 2`. There is no migration
 path yet: an existing non-empty version-0 database, or a database with any
 version other than 2, is rejected instead of being changed in place.
 
-The implemented importer handles verified ChatGPT official account exports.
+This schema covers verified ChatGPT official account exports. CUH activity documents
+use a separate canonical activity database described in [CUH import](cuh-import.md).
 The local reader, bounded HTML/PDF export, deterministic reports, review-gated
 memory store, and provider migration packages are implemented as derived layers
 outside this canonical schema. IndexedDB recovery remains deferred.
@@ -165,16 +166,17 @@ preflight validation result and is not a persisted reconciliation report.
 
 ## Derived layers now implemented outside schema v2
 
-- loopback-only Reading Archive with current/alternative branches; ChatGPT archive
+- Reading Archive with loopback access by default and explicit network binding with current/alternative branches; ChatGPT archive
   reads remain read-only while annotations use a separate writable database;
 - CAS-verified attachment serving and bounded static conversation HTML;
 - selective PDF rendering from static HTML;
 - deterministic JSON/Markdown analysis;
-- separate review-gated `memory.sqlite`, a loopback-only interactive review
-  workbench with source context/batch decisions/reviewed wording, confirmed-only
-  profiles, and ChatGPT continuity packages;
+- separate review-gated `memory.sqlite`, an interactive review
+  workbench with the same optional network binding with source context/batch decisions/reviewed wording, confirmed-only
+  profiles filtered by date, scope and lifecycle, and ChatGPT continuity packages;
 - validation for the source-neutral adapter JSONL envelope;
 - `memory/annotations.sqlite` for feedback, validity dates, bookmarks and reading positions;
+- `canonical/activities.sqlite` for source-linked CUH activity documents;
 - `canonical/pi.sqlite` for Pi session records;
 - `derived/semantic.sqlite` for local semantic retrieval.
 

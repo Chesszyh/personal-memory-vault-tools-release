@@ -14,8 +14,8 @@ authors = [{ name = "chesszyh" }]
 dependencies = []
 
 [project.urls]
-Repository = "https://github.com/Chesszyh/personal-memory-vault"
-Issues = "https://github.com/Chesszyh/personal-memory-vault/issues"
+Repository = "https://github.com/Chesszyh/personal-memory-vault-tools-release"
+Issues = "https://github.com/Chesszyh/personal-memory-vault-tools-release/issues"
 
 [project.optional-dependencies]
 pdf = ["playwright>=1.58,<2"]

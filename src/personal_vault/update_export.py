@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from datetime import date
 import json
 from pathlib import Path
@@ -39,7 +40,10 @@ def extract_export(archive: Path, vault: Path, source_id: str) -> Path:
     destination = vault / "evidence" / "zip" / source_id
     destination.parent.mkdir(parents=True, exist_ok=True)
     stat = archive.stat()
-    identity = {"path": str(archive), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    with archive.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    identity = {"version": 1, "path": str(archive), "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns, "sha256": digest}
     marker = destination.parent / (source_id + ".zip-input.json")
     if destination.exists():
         if not marker.exists() or json.loads(marker.read_text()) != identity:

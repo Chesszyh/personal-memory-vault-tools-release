@@ -51,7 +51,8 @@ class AnnotationTests(unittest.TestCase):
     def test_saved_quote_profile_respects_later_feedback(self):
         self.recall.remember(self.key, "短句", "preference")
         self.recall.remember(self.key, "短句", "preference")
-        self.assertEqual(len(self.recall.profile()["items"]), 1)
+        self.assertEqual(self.recall.profile()["items"], [])
+        self.assertEqual(len(self.recall.profile()["historical_items"]), 1)
         self.recall.feedback(self.key, "outdated")
         self.assertEqual(self.recall.profile()["items"], [])
         self.assertEqual(len(self.recall.profile()["historical_items"]), 1)

@@ -95,7 +95,7 @@ class MemoryReviewHTTPTests(unittest.TestCase):
         self.assertEqual(response_error.exception.code, 400)
         response_error.exception.close()
 
-    def test_static_assets_are_local_and_non_loopback_is_rejected(self) -> None:
+    def test_static_assets_are_local_and_network_binding_is_explicit(self) -> None:
         with urllib.request.urlopen(f"{self.base_url}/", timeout=5) as response:
             html = response.read()
         self.assertIn(b"memory review", html.lower())
@@ -103,8 +103,12 @@ class MemoryReviewHTTPTests(unittest.TestCase):
         with urllib.request.urlopen(f"{self.base_url}/static/app.js", timeout=5) as response:
             app = response.read()
         self.assertNotIn(b"innerHTML", app)
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+        network = create_memory_review_server(self.vault, host="0.0.0.0", port=0)
+        self.addCleanup(network.server_close)
+        self.assertEqual(network.server_address[0], "0.0.0.0")
         with self.assertRaises(MemoryReviewError):
-            create_memory_review_server(self.vault, host="0.0.0.0", port=0)
+            create_memory_review_server(self.vault, host="untrusted.invalid", port=0)
 
     def test_candidate_batches_are_listed_and_filter_progress_counts(self) -> None:
         memory = sqlite3.connect(self.vault / "memory" / "memory.sqlite")

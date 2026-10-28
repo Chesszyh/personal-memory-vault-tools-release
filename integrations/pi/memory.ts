@@ -52,6 +52,22 @@ export default function (pi: ExtensionAPI) {
     },
   });
   pi.registerTool({
+    name: "memory_activity_search", label: "搜索活动日报",
+    description: "Search imported CUH daily reports. Keep source_kind and citation_label: model_summary is a generated activity summary, never a user chat message. Read pinned source revisions with memory_activity_context before drawing conclusions.",
+    parameters: Type.Object({query: Type.String(), limit: Type.Optional(Type.Integer({minimum:1, maximum:20})), budget_chars: Type.Optional(Type.Integer({minimum:500, maximum:40000}))}),
+    async execute(_id, p, signal) { return run(["activity-search", p.query, "--limit", String(p.limit || 8), "--budget-chars", String(p.budget_chars || 6000)], signal); },
+  });
+  pi.registerTool({
+    name: "memory_activity_context", label: "读取活动证据",
+    description: "Read the exact report version or one evidence reference returned by activity search. External references remain explicitly unverified; generated summaries retain their formation type.",
+    parameters: Type.Object({document_id: Type.String(), version_id: Type.Integer(), reference_index: Type.Optional(Type.Integer({minimum:0})), budget_chars: Type.Optional(Type.Integer({minimum:500,maximum:40000}))}),
+    async execute(_id, p, signal) {
+      const args = ["activity-context", p.document_id, String(p.version_id), "--budget-chars", String(p.budget_chars || 6000)];
+      if (p.reference_index !== undefined) args.push("--reference-index", String(p.reference_index));
+      return run(args, signal);
+    },
+  });
+  pi.registerTool({
     name: "memory_context", label: "读取来源上下文",
     description: "Read visible current-branch conversation messages. Use conversation_id and optionally message_id from search. Paginate with offset; use text_offset for long messages. Read context before drawing personal conclusions.",
     parameters: Type.Object({ conversation_id: Type.String(), message_id: Type.Optional(Type.String()),
@@ -92,8 +108,12 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerTool({
     name: "memory_profile", label: "读取已确认记忆",
-    description: "Read confirmed/user-requested quotes plus automatically grouped historical statements. observed.groups are unreviewed historical evidence, not current facts. Keep conflicts and time qualifiers, and use each source link.",
-    parameters: Type.Object({}),
-    async execute(_id, _p, signal) { return run(["profile"], signal); },
+    description: "Read confirmed memories applicable on as_of within scope. needs_review contains unknown validity or unresolved conflicts. historical_items and observed.groups retain historical evidence; they are not current facts.",
+    parameters: Type.Object({as_of: Type.Optional(Type.String()), scope_type: Type.Optional(Type.String()), scope_key: Type.Optional(Type.String())}),
+    async execute(_id, p, signal) {
+      const args = ["profile"];
+      for (const key of ["as_of", "scope_type", "scope_key"] as const) if (p[key]) args.push("--" + key.replaceAll("_", "-"), p[key]!);
+      return run(args, signal);
+    },
   });
 }

@@ -24,33 +24,49 @@
               <small>个人对话档案</small>
             </span>
           </div>
-          <button id="close-sidebar" class="icon-button mobile-only" type="button" aria-label="关闭会话列表">×</button>
+          <button id="close-sidebar" class="icon-button mobile-only" type="button" aria-label="关闭会话列表">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          </button>
         </header>
 
         <div class="workspace-switch" role="tablist" aria-label="归档工作区">
           <button id="show-reader" class="workspace-tab is-active" type="button" role="tab" aria-selected="true">
-            <span aria-hidden="true">▤</span><span>阅读</span>
+            <svg class="tab-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path></svg>
+            <span>阅读</span>
           </button>
           <button id="show-groups" class="workspace-tab" type="button" role="tab" aria-selected="false">
-            <span aria-hidden="true">◎</span><span>群聊</span>
+            <svg class="tab-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+            <span>群聊</span>
           </button>
           <button id="show-analytics" class="workspace-tab" type="button" role="tab" aria-selected="false">
-            <span aria-hidden="true">⌁</span><span>洞察</span>
+            <svg class="tab-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg>
+            <span>洞察</span>
           </button>
         </div>
 
         <label class="archive-scope" for="archive-scope">浏览范围
-          <select id="archive-scope"><option value="all">全部会话</option></select>
+          <select id="archive-scope"><option value="all">全部账号 · 合并去重</option></select>
         </label>
         <form id="search-form" class="search-wrap" role="search">
           <label class="search-box" for="search-input">
-            <span class="search-icon" aria-hidden="true">⌕</span>
-            <input id="search-input" type="search" autocomplete="off" placeholder="搜索标题或消息正文" aria-describedby="search-guidance">
+            <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            <input id="search-input" type="search" autocomplete="off" placeholder="搜索会话标题或正文...">
             <kbd id="search-shortcut" aria-hidden="true">/</kbd>
             <button id="clear-search" class="clear-button" type="button" aria-label="清空搜索" hidden>×</button>
           </label>
-          <p id="search-guidance" class="search-guidance" role="status" aria-live="polite">1–2 个字符将使用逐字匹配；3 个以上使用全文索引</p>
+          <p id="search-guidance" class="search-guidance" role="status" aria-live="polite" hidden></p>
         </form>
+
+        <details id="conversation-filters" class="browse-filters" open>
+          <summary>按月份、日期和项目筛选</summary>
+          <label>月份（最近活动）<select id="filter-month"><option value="">全部月份</option></select></label>
+          <div class="date-filter-row">
+            <label>开始日期<input id="filter-from" type="date"></label>
+            <label>结束日期<input id="filter-to" type="date"></label>
+          </div>
+          <label>所属项目<select id="filter-project"><option value="">全部项目</option><option value="__none__">无项目归属</option></select></label>
+          <div class="filter-actions"><button id="project-label" class="quiet-button" type="button" disabled>命名项目</button><button id="clear-filters" class="quiet-button" type="button">清除筛选</button></div>
+        </details>
 
         <div class="list-summary-row">
           <span id="list-summary">正在读取会话…</span>
@@ -79,15 +95,21 @@
       <main class="main-stage">
         <header class="topbar">
           <div class="topbar-leading">
-            <button id="open-sidebar" class="icon-button mobile-only" type="button" aria-label="打开会话列表">☰</button>
+            <button id="open-sidebar" class="icon-button mobile-only" type="button" aria-label="打开会话列表">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
+            </button>
             <div class="topbar-title">
               <strong id="topbar-conversation-title">Archive Reader</strong>
               <small id="topbar-meta">选择一条会话开始阅读</small>
             </div>
           </div>
           <div class="topbar-actions">
-            <button id="theme-toggle" class="icon-button" type="button" aria-label="切换深浅主题" title="切换深浅主题">◐</button>
-            <button id="drawer-toggle" class="icon-button" type="button" aria-label="打开来源与快照" aria-expanded="false" title="来源与快照">▣</button>
+            <button id="theme-toggle" class="icon-button" type="button" aria-label="切换深浅主题" title="切换深浅主题">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
+            </button>
+            <button id="drawer-toggle" class="icon-button" type="button" aria-label="打开来源与快照" aria-expanded="false" title="来源与快照">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line x1="15" y1="3" x2="15" y2="21"></line></svg>
+            </button>
           </div>
         </header>
 
@@ -137,7 +159,9 @@
             <strong>来源与快照</strong>
             <small>可追溯的只读记录</small>
           </div>
-          <button id="close-drawer" class="icon-button" type="button" aria-label="关闭来源抽屉">×</button>
+          <button id="close-drawer" class="icon-button" type="button" aria-label="关闭来源抽屉">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          </button>
         </header>
         <div class="drawer-tabs" role="tablist" aria-label="来源信息">
           <button id="show-provenance" class="drawer-tab is-active" type="button" role="tab" aria-selected="true">溯源</button>

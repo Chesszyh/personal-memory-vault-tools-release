@@ -1,0 +1,7 @@
+{
+  "name": "personal-memory-vault-reader-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {"test:reader": "playwright test"},
+  "devDependencies": {"@playwright/test": "1.64.1"}
+}
