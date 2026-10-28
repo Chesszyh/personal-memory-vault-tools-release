@@ -1,0 +1,163 @@
+.github/workflows/checks.yml
+  s_ae9c80ff835faf::t_b0295ebeaadcbb 1-50
+.gitignore
+  s_ae9c80ff835faf::t_5d98f39626867f 17-18
+CONTRIBUTING.md
+  s_ae9c80ff835faf::t_a9ad3ee2d7e5ed 8,11-13,17,20-23,32
+HANDOFF.md
+  s_ae9c80ff835faf::t_5d0a574b11136b 10-13
+README.md
+  s_ae9c80ff835faf::t_f5d4cd4eb34d36 3,14,17,19-20,44-45,156-158,202,227,229,231,233,239
+TODO.md
+  s_ae9c80ff835faf::t_860bdaac5f9304 6-7,9-11
+deploy/systemd/personal-vault-reader.service
+  s_ae9c80ff835faf::t_8b656b11aee4cf 1-15
+deploy/systemd/personal-vault-review.service
+  s_ae9c80ff835faf::t_4625f3f7f3db60 1-15
+docs/cuh-import.md
+  s_ae9c80ff835faf::t_f9bcca9e6f1e27 1-45
+docs/interchange-v1.md
+  s_ae9c80ff835faf::t_e80707b37ec78e 27-29
+docs/local-http-security.md
+  s_ae9c80ff835faf::t_6e4b66790e0e15 1-23
+docs/local-workbench.md
+  s_ae9c80ff835faf::t_e7e3e04e28c276 14,24-32,39,44-45,55-56,59,61,63
+docs/memory-lifecycle-cuh-design.md
+  s_ae9c80ff835faf::t_c38f94ce5c3456 1-6
+docs/memory-lifecycle.md
+  s_ae9c80ff835faf::t_c5696d9685f4b3 1-48
+docs/memory-review.md
+  s_ae9c80ff835faf::t_2b7a326255768c 1-31
+docs/pi-recall.md
+  s_ae9c80ff835faf::t_a59c1f044576d1 30,95-96
+docs/reader-browsing.md
+  s_ae9c80ff835faf::t_fee39c188593fc 1-15
+docs/reader-rendering.md
+  s_ae9c80ff835faf::t_9134a9d51a69e6 1-32
+docs/schema-v1.md
+  s_ae9c80ff835faf::t_530ded6fbfadcf 9-10,169,174-176,179
+docs/self-hosting.md
+  s_ae9c80ff835faf::t_dd79b4d4ba8c50 1-84
+integrations/pi/memory.ts
+  s_ae9c80ff835faf::t_0a25e64546e076 54-69,111-117
+integrations/pi/system.md
+  s_ae9c80ff835faf::t_75d8c9f6a119e6 1-2,4
+package-lock.json
+  s_ae9c80ff835faf::t_3090c9c56bf638 1-58
+package.json
+  s_ae9c80ff835faf::t_f5e2755fbf88ed 1-7
+playwright.config.mjs
+  s_ae9c80ff835faf::t_a93143f71de461 1-11
+pyproject.toml
+  s_ae9c80ff835faf::t_626d9cf2dfa7b3 17-18
+scripts/check-distributions.py
+  s_ae9c80ff835faf::t_c1dc87e9eef2c8 1-56
+src/personal_vault/activities.py
+  s_ae9c80ff835faf::t_d49014bcb8aee7 1-457
+src/personal_vault/annotations.py
+  s_ae9c80ff835faf::t_e4030f105cb321 36,114-131
+src/personal_vault/cli.py
+  s_ae9c80ff835faf::t_dd3e512a6459db 60-61,299-300,307,312,387-408,430,434-458,466-467,470,472,486-488,692,825-839,857-858,870,893,934-935
+src/personal_vault/local_http.py
+  s_ae9c80ff835faf::t_9401c5fe3546fc 1-46
+src/personal_vault/memory_lifecycle.py
+  s_ae9c80ff835faf::t_004451033f0187 1-242
+src/personal_vault/memory_review.py
+  s_ae9c80ff835faf::t_ead6c76aa8fdc2 15,19-22,38,215-216,249,254-255,304-305,318-326,329-331,436,438,442,446,486,488,497,499,504,524-527,548,555-560,593-594,606-609,630,633-634
+src/personal_vault/memory_review_static/app.js
+  s_ae9c80ff835faf::t_7e984cea4291eb 10-19,26-38,44-47,54-58,63-67,69,75,83,86-90,100-102,114-115,123-125,137-139,146,171-173,175,177-187,206-210,213-215,224,238-248,250,255,257,268-270,272-275,292,323-341,348,369-370,386-389,391-400,414-415,417-446,458-467,476-479,481-484,491-494,498-501,506-509,511,513-516,521-528,537-540,545-552,555,565-654,659-711,718-722,725,727-733,735-765,768-776,780,785-789,792-798,800-819,822-827,829,833-837,839-845,847-849,853-858
+src/personal_vault/memory_review_static/index.html
+  s_ae9c80ff835faf::t_97f6e584fc9299 7-8,11,16-49,53-59,61,70-81,116,122,141-146,154,157,161,166-172,195-203,218-229,231-265,268-292,294,297-310,312-315
+src/personal_vault/memory_review_static/lifecycle.js
+  s_ae9c80ff835faf::t_d854aa50a83200 1-222
+src/personal_vault/memory_review_static/styles.css
+  s_ae9c80ff835faf::t_6cbd3d13ef8a56 3-4,6-32,37-1413,1416-1440,1444-1485,1489-1495
+src/personal_vault/memory_store.py
+  s_ae9c80ff835faf::t_1d2f2cef5fcf49 18-19,22,79,130-136,141,153,163-187,189,289,338,344,355,388,397,408,438,446,460,471-475,487-490,494-501,509-511,524,530-532,550,567-568,581,594
+src/personal_vault/migration.py
+  s_ae9c80ff835faf::t_c0e2809e0ac3ff 52,109-110,122-123,129-131,151,174-175,182-185
+src/personal_vault/reader.py
+  s_ae9c80ff835faf::t_083d37d74be17d 18,22,26,32-34,36,218-221,224,226-238,240-246,1061,1129,1466,1468-1471,1489,1499-1515,1550-1557,1647,1660-1662,1853
+src/personal_vault/reader_content.py
+  s_ae9c80ff835faf::t_b63f5bd3a14769 1-42
+src/personal_vault/reader_library.py
+  s_ae9c80ff835faf::t_5f513d0bbbbb9f 1-90
+src/personal_vault/reader_static/activities.css
+  s_ae9c80ff835faf::t_31fdbed37f4f85 1-50
+src/personal_vault/reader_static/activities.html
+  s_ae9c80ff835faf::t_328a405e7df023 1-39
+src/personal_vault/reader_static/activities.js
+  s_ae9c80ff835faf::t_9f4e3024e0226a 1-102
+src/personal_vault/reader_static/annotations.js
+  s_ae9c80ff835faf::t_f38fc7df1f153d 1-2,15-26,28,34-35,50-52,61,65-66,70-73
+src/personal_vault/reader_static/app.js
+  s_ae9c80ff835faf::t_c19b73b5dfcb9d 2,17-18,57-62,64-65,67,119,135-152,268,322,331-336,341-342,344,347,390-394,401-402,480-489,504-506,509,568-581,589-590,592,608,760-872,888-895,897-902,911,936,945,947-955,957,1188-1189,1794-1834
+src/personal_vault/reader_static/index.html
+  s_ae9c80ff835faf::t_ff858da815f24b 27-29,34-35,38-39,42-43,48,52-53,57,60-70,98-100,107-112,162-164
+src/personal_vault/reader_static/markdown.js
+  s_ae9c80ff835faf::t_7da4f98d7d83ff 3,22,24-25,29-30,70,80,89-92,94-95,97,103,109-122
+src/personal_vault/reader_static/rich_components.js
+  s_ae9c80ff835faf::t_dd527c7216d516 1-326
+src/personal_vault/reader_static/styles.css
+  s_ae9c80ff835faf::t_132a5b37430838 4,6-25,28-32,37-59,117,130,165-166,169-173,175,186-187,195-198,203-204,208,211,221,225,227,232,237,243,246-247,251-256,265-266,271,276,280,287,292-294,313-315,318-319,321-322,327-328,331,334,338,343,346-350,358,363,367,388,405,408-409,411,414-415,419,423,425,529-530,533-534,569,631,633,635-636,638,651-659,667,686,688,690,697-700,705,707,714-715,720,723,728-729,733,735,739,747-748,753,760-761,764,767-768,773-775,787-788,790,794-796,800-801,807,813,815-817,833,835-837,843,847-851,854-865,1608,1610-1611,1614-1615,1620-1621,1625-1627,1629-1678,1683,1688-1919,1921-2137
+src/personal_vault/recall.py
+  s_ae9c80ff835faf::t_684a1b52980af7 245-250,252-285,287-296,299,302-303,305-308,311-323,356-368,372
+src/personal_vault/sqlite_migrations.py
+  s_ae9c80ff835faf::t_be848d65f5eba9 1-18
+src/personal_vault/update_export.py
+  s_ae9c80ff835faf::t_b8c023c299e531 5,43-46
+tests/browser/fixtures.mjs
+  s_ae9c80ff835faf::t_ce2fa0c0cb752f 1-35
+tests/browser/reader.spec.mjs
+  s_ae9c80ff835faf::t_9aac808fbd6d1e 1-216
+tests/browser/review.spec.mjs
+  s_ae9c80ff835faf::t_bb652e2b54575f 1-59
+tests/browser/serve.py
+  s_ae9c80ff835faf::t_bde0c1e367785b 1-46
+tests/browser/serve_review.py
+  s_ae9c80ff835faf::t_92095d04da0b94 1-23
+tests/test_activities.py
+  s_ae9c80ff835faf::t_8ba0fff1032664 1-226
+tests/test_annotations.py
+  s_ae9c80ff835faf::t_a722f33eebb450 54-55
+tests/test_cli.py
+  s_ae9c80ff835faf::t_7ce48d864326c2 84,107,129,132,136-140
+tests/test_evidence.py
+  s_ae9c80ff835faf::t_08ab4c18491697 4,192-201
+tests/test_extension_recovery.py
+  s_ae9c80ff835faf::t_cf18d7278129e9 451,784
+tests/test_library.py
+  s_ae9c80ff835faf::t_d546794ce8675b 2-5,36-96
+tests/test_local_http.py
+  s_ae9c80ff835faf::t_0cf70b22a2b671 1-166
+tests/test_memory_lifecycle.py
+  s_ae9c80ff835faf::t_93653537c5025f 1-171
+tests/test_memory_review.py
+  s_ae9c80ff835faf::t_1c8a311919dad4 98,106-109,111
+tests/test_memory_store.py
+  s_ae9c80ff835faf::t_8f4448a7e88fc4 117
+tests/test_migration.py
+  s_ae9c80ff835faf::t_4ceeb7b0e8147b 9,37-39
+tests/test_reader.py
+  s_ae9c80ff835faf::t_007f6f68ed2fb1 643,677-682
+tests/test_recall.py
+  s_ae9c80ff835faf::t_7329f691161fff 115-118
+tests/test_update_export.py
+  s_ae9c80ff835faf::t_0b972798bca700 4,11,58-93
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ba24a09c0df9f7de670887d2f070c5f0dfd2e36b",
+  "prompts": {},
+  "sessions": {
+    "s_ae9c80ff835faf": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a18231-aea2-79e0-8305-757353a03cf9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "Chesszyh <chesszyh987@gmail.com>"
+    }
+  }
+}
