@@ -6,6 +6,7 @@ import json
 import sqlite3
 import contextlib
 import io
+import sys
 from pathlib import Path
 
 from personal_vault.chatgpt_export import (
@@ -132,6 +133,31 @@ class ChatGPTExportImportTests(unittest.TestCase):
             )
 
         self.assertFalse(self.output.exists())
+
+    def test_imports_deep_conversation_with_leaves_listed_before_parents(self) -> None:
+        conversation = self.conversation()
+        message = conversation["mapping"]["message-1"]["message"]
+        node_count = sys.getrecursionlimit() + 100
+        mapping = {}
+        for index in reversed(range(node_count)):
+            key = f"node-{index}"
+            mapping[key] = {
+                "id": key,
+                "parent": f"node-{index - 1}" if index else None,
+                "children": [f"node-{index + 1}"] if index + 1 < node_count else [],
+                "message": dict(message, id=key) if index else None,
+            }
+        conversation.update(mapping=mapping, current_node=f"node-{node_count - 1}")
+        self.write_conversations([conversation])
+        self.write_manifest()
+
+        result = import_chatgpt_export(
+            evidence_root=self.evidence,
+            manifest_path=self.manifest,
+            output_root=self.output,
+            identity_scope="chatgpt-account-fixture",
+        )
+        self.assertEqual(result.nodes, node_count)
 
     def test_rejects_output_inside_the_verified_evidence_tree(self) -> None:
         self.write_conversations([self.conversation()])

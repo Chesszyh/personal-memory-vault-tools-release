@@ -13,6 +13,8 @@ from pathlib import Path, PurePosixPath
 from collections.abc import Callable
 from typing import Any, Iterable, Mapping
 
+from personal_vault.decode_export import DECODE_SCHEMA
+from personal_vault.decoders.chatgpt import _message_text, message_columns
 from personal_vault.database import SCHEMA_VERSION
 
 
@@ -508,23 +510,6 @@ def _snapshot_state_digest(
     )
 
 
-def _message_text(message: dict[str, Any]) -> str:
-    content = message.get("content")
-    if not isinstance(content, dict):
-        return ""
-    fragments: list[str] = []
-    if isinstance(content.get("text"), str):
-        fragments.append(content["text"])
-    parts = content.get("parts")
-    if isinstance(parts, list):
-        for part in parts:
-            if isinstance(part, str):
-                fragments.append(part)
-            elif isinstance(part, dict) and isinstance(part.get("text"), str):
-                fragments.append(part["text"])
-    return "\n".join(fragments)
-
-
 def _validate_raw_payloads(database: sqlite3.Connection, checks: _Checks) -> None:
     mismatches = 0
     normalized_mismatches = 0
@@ -544,25 +529,21 @@ def _validate_raw_payloads(database: sqlite3.Connection, checks: _Checks) -> Non
         ("group_message_versions", "group_message"),
     )
     for table, normalized_kind in version_specs:
-        for row in database.execute(f"SELECT * FROM {table}"):
+        sql = f"SELECT v.* FROM {table} v"
+        if normalized_kind == "message":
+            sql = """SELECT v.*, s.kind AS source_kind FROM message_versions v
+                JOIN message_identities m ON m.id=v.message_identity_id
+                JOIN conversation_identities c ON c.id=m.conversation_identity_id
+                JOIN sources s ON s.id=c.source_id"""
+        for row in database.execute(sql):
             try:
                 raw = json.loads(row["raw_json"])
             except (json.JSONDecodeError, TypeError):
                 mismatches += 1
                 continue
             mismatches += _json_hash(raw) != row["raw_sha256"]
-            if normalized_kind == "message":
-                author = raw.get("author") if isinstance(raw.get("author"), dict) else {}
-                content = raw.get("content") if isinstance(raw.get("content"), dict) else {}
-                expected = (
-                    author.get("role"),
-                    author.get("name"),
-                    content.get("content_type"),
-                    raw.get("create_time"),
-                    raw.get("update_time"),
-                    raw.get("status"),
-                    raw.get("recipient"),
-                )
+            if normalized_kind == "message" and row["source_kind"] == "chatgpt_official_export":
+                expected = message_columns(raw)
                 actual = tuple(
                     row[key]
                     for key in (
@@ -706,9 +687,9 @@ _SNAPSHOT_INVARIANTS = {
         LEFT JOIN node_observations cno ON cno.snapshot_id=co.snapshot_id
              AND cno.node_identity_id=cni.id
         WHERE co.snapshot_id=? AND (ci.source_id<>s.source_id
-          OR cv.conversation_identity_id<>co.conversation_identity_id
-          OR sr.snapshot_id<>co.snapshot_id OR cni.id IS NULL
-          OR cni.conversation_identity_id<>co.conversation_identity_id OR cno.id IS NULL)""",
+          OR cv.conversation_identity_id<>co.conversation_identity_id OR sr.snapshot_id<>co.snapshot_id
+          OR (co.current_node_identity_key<>'' AND (cni.id IS NULL
+              OR cni.conversation_identity_id<>co.conversation_identity_id OR cno.id IS NULL)))""",
     "node_links": """SELECT count(*) FROM node_observations no
         JOIN node_identities ni ON ni.id=no.node_identity_id
         JOIN node_versions nv ON nv.id=no.node_version_id
@@ -761,19 +742,19 @@ _SNAPSHOT_INVARIANTS = {
                  WHERE x.snapshot_id=co.snapshot_id
                    AND x.conversation_identity_id=co.conversation_identity_id)
         LEFT JOIN node_identities ni ON ni.id=cb.node_identity_id
-        WHERE co.snapshot_id=? AND (ni.identity_key IS NULL
-          OR ni.identity_key<>co.current_node_identity_key)""",
-    "dag_reachability": """WITH RECURSIVE reachable(node_identity_id) AS (
-        SELECT node_identity_id FROM node_observations
-         WHERE snapshot_id=? AND parent_node_identity_id IS NULL
+        WHERE co.snapshot_id=? AND coalesce(ni.identity_key,'')<>co.current_node_identity_key""",
+    "dag_reachability": """WITH RECURSIVE links AS MATERIALIZED (
+        SELECT node_identity_id, parent_node_identity_id
+          FROM node_observations WHERE snapshot_id=?
+        ), reachable(node_identity_id) AS (
+        SELECT node_identity_id FROM links WHERE parent_node_identity_id IS NULL
         UNION
-        SELECT child.node_identity_id FROM node_observations child
-        JOIN reachable parent ON parent.node_identity_id=child.parent_node_identity_id
-         WHERE child.snapshot_id=?
+        SELECT child.node_identity_id FROM reachable parent
+        CROSS JOIN links child ON child.parent_node_identity_id=parent.node_identity_id
         )
-        SELECT count(*) FROM node_observations no LEFT JOIN reachable r
-          ON r.node_identity_id=no.node_identity_id
-         WHERE no.snapshot_id=? AND r.node_identity_id IS NULL""",
+        SELECT count(*) FROM links LEFT JOIN reachable r
+          ON r.node_identity_id=links.node_identity_id
+         WHERE r.node_identity_id IS NULL""",
     "group_thread_links": """SELECT count(*) FROM group_thread_observations go
         JOIN group_thread_identities gi ON gi.id=go.group_thread_identity_id
         JOIN group_thread_versions gv ON gv.id=go.group_thread_version_id
@@ -873,7 +854,13 @@ def _validate_snapshot_invariants(
     snapshot_id: int,
     label: str,
 ) -> None:
+    legacy = database.execute(
+        """SELECT o.kind='chatgpt_official_export' FROM snapshots s
+           JOIN sources o ON o.id=s.source_id WHERE s.id=?""", (snapshot_id,),
+    ).fetchone()[0]
     for name, query in _SNAPSHOT_INVARIANTS.items():
+        if not legacy and name in {"claims", "claims_extra", "source_file_coverage"}:
+            continue
         parameters = (snapshot_id,) * query.count("?")
         checks.violations(
             f"snapshot.{label}.invariant.{name}.violations",
@@ -1066,6 +1053,12 @@ def _validate_manifest_and_ndjson(
                 )
             }
             coverage_failures += manifest_files != coverage_rows
+            if snapshot["source_kind"] != "chatgpt_official_export":
+                manifest_path = Path(snapshot["evidence_manifest_path"])
+                raw_dir = Path("raw").joinpath(*manifest_path.parts[1:-1], manifest_path.stem)
+                for name, (size, sha256) in manifest_files.items():
+                    digest = _digest_vault_file(root_fd, (raw_dir / name).as_posix())
+                    coverage_failures += (digest.size, digest.sha256) != (size, sha256)
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError, TypeError, KeyError):
             coverage_failures += 1
 
@@ -1077,13 +1070,19 @@ def _validate_manifest_and_ndjson(
                 str(snapshot["source_records_ndjson_path"]),
                 str(snapshot["source_records_ndjson_sha256"]),
             )
-            ndjson_failures += _validate_conversations_ndjson(
-                database,
-                root_fd,
-                snapshot_id,
-                str(snapshot["decoded_ndjson_path"]),
-                str(snapshot["decoded_ndjson_sha256"]),
-            )
+            if snapshot["source_kind"] == "chatgpt_official_export":
+                ndjson_failures += _validate_conversations_ndjson(
+                    database,
+                    root_fd,
+                    snapshot_id,
+                    str(snapshot["decoded_ndjson_path"]),
+                    str(snapshot["decoded_ndjson_sha256"]),
+                )
+            else:
+                ndjson_failures += _validate_decoded_conversations(
+                    database, root_fd, snapshot_id,
+                    str(snapshot["decoded_ndjson_path"]), str(snapshot["decoded_ndjson_sha256"]),
+                )
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
             ndjson_failures += 1
     checks.violations("snapshot_artifacts.hash.violations", artifact_failures)
@@ -1216,6 +1215,65 @@ def _validate_conversations_ndjson(
     return int(failures)
 
 
+def _validate_decoded_conversations(
+    database: sqlite3.Connection, root_fd: int, snapshot_id: int,
+    relative_path: str, expected_file_hash: str,
+) -> int:
+    failures = 0
+    expected_source = database.execute(
+        """SELECT o.provider,o.identity_scope,s.snapshot_key,s.captured_at FROM snapshots s
+           JOIN sources o ON o.id=s.source_id WHERE s.id=?""", (snapshot_id,),
+    ).fetchone()
+    seen = set()
+
+    def consume(line_number: int, record: dict[str, Any]) -> None:
+        nonlocal failures
+        if line_number == 0:
+            failures += record.get("record_type") != "export" or record.get("schema") != DECODE_SCHEMA
+            failures += tuple(record.get(k) for k in expected_source.keys()) != tuple(expected_source)
+            return
+        try:
+            native_id = record["native_id"]
+            failures += native_id in seen or record.get("record_type") != "conversation"
+            seen.add(native_id)
+            row = database.execute(
+                """SELECT sr.raw_sha256,ci.id FROM source_records sr
+                   JOIN conversation_observations co ON co.source_record_id=sr.id
+                   JOIN conversation_identities ci ON ci.id=co.conversation_identity_id
+                   WHERE sr.snapshot_id=? AND sr.source_file_path=? AND sr.json_pointer=?
+                     AND sr.record_kind='conversation' AND ci.native_id=?""",
+                (snapshot_id, record["source_file"], record["pointer"], native_id),
+            ).fetchone()
+            if row is None:
+                failures += 1
+                return
+            failures += _json_hash(record["raw"]) != row["raw_sha256"]
+            rows = database.execute(
+                """SELECT mi.native_id,mo.json_pointer,mv.raw_sha256,mv.author_role,
+                          mv.content_type,sd.content
+                   FROM message_observations mo
+                   JOIN message_identities mi ON mi.id=mo.message_identity_id
+                   JOIN message_versions mv ON mv.id=mo.message_version_id
+                   JOIN search_documents sd ON sd.message_version_id=mv.id
+                   WHERE mo.snapshot_id=? AND mi.conversation_identity_id=?""",
+                (snapshot_id, row["id"]),
+            )
+            expected = sorted(
+                (m["native_id"], m["pointer"], _json_hash(m["raw"]), m["role"], m["content_type"], m["text"])
+                for node in record["nodes"] if (m := node["message"]) is not None
+            )
+            failures += sorted(tuple(item) for item in rows) != expected
+        except (KeyError, TypeError):
+            failures += 1
+
+    count, digest = _scan_ndjson(root_fd, relative_path, consume)
+    failures += digest.sha256 != expected_file_hash
+    failures += count != 1 + _count(
+        database, "SELECT count(*) FROM conversation_observations WHERE snapshot_id=?", (snapshot_id,),
+    )
+    return int(failures)
+
+
 def _validate_cas(
     database: sqlite3.Connection, root_fd: int, checks: _Checks
 ) -> None:
@@ -1266,13 +1324,18 @@ def _validate_search(database: sqlite3.Connection, checks: _Checks) -> None:
     mismatches = 0
     for row in database.execute(
         "SELECT sd.*,mv.raw_json,mi.identity_key expected_identity,mv.author_role expected_role,"
-        "mv.content_type expected_content_type FROM search_documents sd "
+        "mv.content_type expected_content_type,s.kind source_kind FROM search_documents sd "
         "JOIN message_versions mv ON mv.id=sd.message_version_id "
         "JOIN message_identities mi ON mi.id=mv.message_identity_id "
+        "JOIN conversation_identities ci ON ci.id=mi.conversation_identity_id "
+        "JOIN sources s ON s.id=ci.source_id "
         "WHERE sd.document_kind='conversation_message'"
     ):
         try:
-            expected_content = _message_text(json.loads(row["raw_json"]))
+            expected_content = (
+                _message_text(json.loads(row["raw_json"])) if row["source_kind"] == "chatgpt_official_export"
+                else row["content"]
+            )
         except (json.JSONDecodeError, TypeError):
             mismatches += 1
             continue
@@ -1412,7 +1475,9 @@ def validate_archive(
 
                 snapshots = tuple(
                     database.execute(
-                        "SELECT * FROM snapshots ORDER BY source_id,captured_at_us,snapshot_key"
+                        """SELECT s.*,o.kind AS source_kind FROM snapshots s
+                           JOIN sources o ON o.id=s.source_id
+                           ORDER BY s.source_id,s.captured_at_us,s.snapshot_key"""
                     )
                 )
                 _global_metrics(database, checks)

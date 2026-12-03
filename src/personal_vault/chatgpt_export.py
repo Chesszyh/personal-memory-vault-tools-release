@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, Iterable
+from typing import Any, BinaryIO
 
 from personal_vault.database import (
     SCHEMA_SHA256,
@@ -22,8 +22,22 @@ from personal_vault.database import (
 from personal_vault.evidence import EvidenceError, load_manifest, verify_manifest
 
 
-class ChatGPTImportError(RuntimeError):
-    """Raised when an official ChatGPT export cannot be imported safely."""
+from personal_vault.conversation_archive import (
+    ArchiveImportError, AssetResolution as _AssetResolution, _canonical_json,
+    _file_hash, _insert_identity, _insert_source_records,
+    _integer_id, _json_hash, _now, _publish_no_clobber, _record_diagnostic,
+    _record_source_absences, _store_source_snapshot_state_digests,
+    _stored_path, _verify_snapshot_state_digest, insert_asset, insert_conversation,
+)
+from personal_vault.decoders.chatgpt import (
+    ChatGPTImportError, CONVERSATION_SHARD, _extract_message_asset_references,
+    _load_shards, _message_text, _validate_provider_export_manifest, _write_staging_ndjson,
+    decode_chatgpt_conversation,
+)
+
+
+def _unknown(value: dict[str, Any], known: frozenset[str]) -> str:
+    return _canonical_json({key: item for key, item in value.items() if key not in known})
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,65 +74,6 @@ class ChatGPTDoctorResult:
     physical_assets: int
 
 
-@dataclass(frozen=True, slots=True)
-class _ValidatedConversation:
-    native_id: str
-    current_node: str
-    current_branch: tuple[str, ...]
-    node_count: int
-    message_count: int
-    warnings: tuple[tuple[str, dict[str, Any]], ...]
-
-
-CONVERSATION_KNOWN_FIELDS = frozenset(
-    {
-        "id",
-        "conversation_id",
-        "title",
-        "create_time",
-        "update_time",
-        "mapping",
-        "current_node",
-        "conversation_template_id",
-        "gizmo_id",
-        "gizmo_type",
-        "is_archived",
-        "is_starred",
-        "is_read_only",
-        "is_study_mode",
-        "default_model_slug",
-        "safe_urls",
-        "blocked_urls",
-        "moderation_results",
-        "plugin_ids",
-        "async_status",
-        "disabled_tool_ids",
-        "is_do_not_remember",
-        "memory_scope",
-        "context_scopes",
-        "sugar_item_id",
-        "sugar_item_visible",
-        "pinned_time",
-        "voice",
-    }
-)
-NODE_KNOWN_FIELDS = frozenset({"id", "message", "parent", "children"})
-MESSAGE_KNOWN_FIELDS = frozenset(
-    {
-        "id",
-        "author",
-        "create_time",
-        "update_time",
-        "content",
-        "status",
-        "end_turn",
-        "weight",
-        "metadata",
-        "recipient",
-        "channel",
-    }
-)
-CONVERSATION_SHARD = re.compile(r"^conversations(?:-(\d+))?\.json$")
 IMPORTER_VERSION = 2
 DATABASE_SCHEMA_VERSION = SCHEMA_VERSION
 IMPORT_CONFIG_SHA256 = hashlib.sha256(
@@ -128,382 +83,13 @@ IMPORT_CONFIG_SHA256 = hashlib.sha256(
     ).encode("ascii")
 ).hexdigest()
 
-_SNAPSHOT_DIRECT_STATE_TABLES = (
-    "source_records",
-    "conversation_observations",
-    "node_observations",
-    "message_observations",
-    "current_branch_nodes",
-    "asset_observations",
-    "message_asset_refs",
-    "library_asset_refs",
-    "library_source_refs",
-    "diagnostics",
-    "snapshot_claims",
-    "source_file_coverage",
-    "source_absences",
-    "group_thread_observations",
-    "group_message_observations",
-    "group_message_asset_refs",
-)
-
-_SNAPSHOT_RELATED_STATE_QUERIES = (
-    (
-        "sources",
-        "SELECT src.* FROM sources src JOIN snapshots s ON s.source_id = src.id WHERE s.id = ?",
-    ),
-    ("snapshots", "SELECT * FROM snapshots WHERE id = ?"),
-    ("import_runs", "SELECT * FROM import_runs WHERE snapshot_id = ?"),
-    (
-        "conversation_identities",
-        """SELECT DISTINCT i.* FROM conversation_identities i
-              JOIN conversation_observations o ON o.conversation_identity_id = i.id
-             WHERE o.snapshot_id = ?""",
-    ),
-    (
-        "conversation_versions",
-        """SELECT DISTINCT v.* FROM conversation_versions v
-              JOIN conversation_observations o ON o.conversation_version_id = v.id
-             WHERE o.snapshot_id = ?""",
-    ),
-    (
-        "node_identities",
-        """SELECT DISTINCT i.* FROM node_identities i
-              JOIN node_observations o ON o.node_identity_id = i.id
-             WHERE o.snapshot_id = ?""",
-    ),
-    (
-        "node_versions",
-        """SELECT DISTINCT v.* FROM node_versions v
-              JOIN node_observations o ON o.node_version_id = v.id
-             WHERE o.snapshot_id = ?""",
-    ),
-    (
-        "message_identities",
-        """SELECT DISTINCT i.* FROM message_identities i
-              JOIN message_observations o ON o.message_identity_id = i.id
-             WHERE o.snapshot_id = ?""",
-    ),
-    (
-        "message_versions",
-        """SELECT DISTINCT v.* FROM message_versions v
-              JOIN message_observations o ON o.message_version_id = v.id
-             WHERE o.snapshot_id = ?""",
-    ),
-    (
-        "assets",
-        """SELECT DISTINCT a.* FROM assets a
-              JOIN asset_observations o ON o.asset_id = a.id
-             WHERE o.snapshot_id = ?""",
-    ),
-    (
-        "group_thread_identities",
-        """SELECT DISTINCT i.* FROM group_thread_identities i
-              JOIN group_thread_observations o ON o.group_thread_identity_id = i.id
-             WHERE o.snapshot_id = ?""",
-    ),
-    (
-        "group_thread_versions",
-        """SELECT DISTINCT v.* FROM group_thread_versions v
-              JOIN group_thread_observations o ON o.group_thread_version_id = v.id
-             WHERE o.snapshot_id = ?""",
-    ),
-    (
-        "group_message_identities",
-        """SELECT DISTINCT i.* FROM group_message_identities i
-              JOIN group_message_observations o ON o.group_message_identity_id = i.id
-             WHERE o.snapshot_id = ?""",
-    ),
-    (
-        "group_message_versions",
-        """SELECT DISTINCT v.* FROM group_message_versions v
-              JOIN group_message_observations o ON o.group_message_version_id = v.id
-             WHERE o.snapshot_id = ?""",
-    ),
-    (
-        "search_documents",
-        """SELECT DISTINCT d.* FROM search_documents d
-             WHERE d.message_version_id IN (
-                       SELECT o.message_version_id FROM message_observations o
-                        WHERE o.snapshot_id = ?
-                   )
-                OR d.group_message_version_id IN (
-                       SELECT o.group_message_version_id FROM group_message_observations o
-                        WHERE o.snapshot_id = ?
-                   )""",
-    ),
-)
-
-
-def _canonical_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def _json_hash(value: Any) -> str:
-    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
-
-
-def _file_hash(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
-
-
 def _safe_component(value: str) -> str:
     component = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._")
     return component or "snapshot"
 
 
-def _unknown(value: dict[str, Any], known: frozenset[str]) -> str:
-    return _canonical_json({key: item for key, item in value.items() if key not in known})
-
-
 def _identity_prefix(identity_scope: str, conversation_id: str) -> str:
     return f"openai/chatgpt-official/{identity_scope}/conversations/{conversation_id}"
-
-
-def _load_shards(evidence_root: Path, manifest: dict[str, Any]) -> tuple[str, ...]:
-    export_manifest = evidence_root / "export_manifest.json"
-    shard_names: list[str] = []
-    if export_manifest.is_file():
-        try:
-            exported = json.loads(export_manifest.read_text(encoding="utf-8"))
-            logical = exported.get("logical_files", {}).get("conversations.json", {})
-            files = logical.get("files")
-        except (OSError, json.JSONDecodeError, AttributeError) as error:
-            raise ChatGPTImportError(f"cannot read export_manifest.json: {error}") from error
-        if isinstance(files, list) and all(isinstance(item, str) for item in files):
-            shard_names = list(files)
-    if not shard_names:
-        for entry in manifest["entries"]:
-            path = entry.get("path")
-            if (
-                entry.get("kind") == "file"
-                and isinstance(path, str)
-                and CONVERSATION_SHARD.fullmatch(path)
-            ):
-                shard_names.append(path)
-
-        def shard_order(name: str) -> tuple[int, int, str]:
-            match = CONVERSATION_SHARD.fullmatch(name)
-            assert match is not None
-            suffix = match.group(1)
-            return (0 if suffix is None else 1, -1 if suffix is None else int(suffix), name)
-
-        shard_names.sort(key=shard_order)
-    if not shard_names:
-        raise ChatGPTImportError("no conversations JSON shards found in verified evidence")
-
-    manifest_files = {
-        entry["path"]
-        for entry in manifest["entries"]
-        if entry.get("kind") == "file" and isinstance(entry.get("path"), str)
-    }
-    for name in shard_names:
-        if name not in manifest_files:
-            raise ChatGPTImportError(f"conversation shard is not in evidence manifest: {name}")
-        if not CONVERSATION_SHARD.fullmatch(name):
-            raise ChatGPTImportError(f"invalid conversation shard path: {name}")
-    if len(shard_names) != len(set(shard_names)):
-        raise ChatGPTImportError("export manifest contains duplicate conversation shards")
-    return tuple(shard_names)
-
-
-def _validate_provider_export_manifest(
-    evidence_root: Path, evidence_manifest: dict[str, Any]
-) -> None:
-    path = evidence_root / "export_manifest.json"
-    if not path.is_file():
-        return
-    try:
-        provider_manifest = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise ChatGPTImportError(f"cannot read export_manifest.json: {error}") from error
-    if not isinstance(provider_manifest, dict):
-        raise ChatGPTImportError("export_manifest.json must be an object")
-    export_files = provider_manifest.get("export_files")
-    logical_files = provider_manifest.get("logical_files")
-    if not isinstance(export_files, list) or not isinstance(logical_files, dict):
-        raise ChatGPTImportError("export_manifest.json has invalid file inventories")
-    evidence_files = {
-        entry["path"]: entry["size"]
-        for entry in evidence_manifest["entries"]
-        if entry.get("kind") == "file" and isinstance(entry.get("path"), str)
-    }
-    provider_files: dict[str, int] = {}
-    for item in export_files:
-        if not isinstance(item, dict):
-            raise ChatGPTImportError("provider export file entry is invalid")
-        relative = item.get("path")
-        size = item.get("size_bytes")
-        if not isinstance(relative, str) or not isinstance(size, int):
-            raise ChatGPTImportError("provider export file entry is incomplete")
-        pure = PurePosixPath(relative)
-        if pure.is_absolute() or ".." in pure.parts or not pure.parts:
-            raise ChatGPTImportError(f"unsafe provider export path: {relative}")
-        if relative in provider_files:
-            raise ChatGPTImportError(f"duplicate provider export path: {relative}")
-        provider_files[relative] = size
-    expected_provider_files = {
-        relative: size
-        for relative, size in evidence_files.items()
-        if relative != "export_manifest.json"
-    }
-    if provider_files != expected_provider_files:
-        raise ChatGPTImportError("provider export file inventory does not match evidence")
-    for logical_name, logical in logical_files.items():
-        if not isinstance(logical_name, str) or not isinstance(logical, dict):
-            raise ChatGPTImportError("provider logical file entry is invalid")
-        files = logical.get("files")
-        if not isinstance(files, list) or not all(isinstance(item, str) for item in files):
-            raise ChatGPTImportError(f"provider logical file list is invalid: {logical_name}")
-        if len(files) != len(set(files)) or any(item not in provider_files for item in files):
-            raise ChatGPTImportError(f"provider logical file does not resolve: {logical_name}")
-
-
-def _validate_conversation(raw: Any, source_file: str, array_index: int) -> _ValidatedConversation:
-    location = f"{source_file}[{array_index}]"
-    if not isinstance(raw, dict):
-        raise ChatGPTImportError(f"conversation is not an object: {location}")
-    conversation_id = raw.get("id")
-    if not isinstance(conversation_id, str) or not conversation_id:
-        raise ChatGPTImportError(f"conversation has no native id: {location}")
-    alternate_id = raw.get("conversation_id")
-    if alternate_id is not None and alternate_id != conversation_id:
-        raise ChatGPTImportError(f"conversation id mismatch: {conversation_id}")
-    mapping = raw.get("mapping")
-    if not isinstance(mapping, dict) or not mapping:
-        raise ChatGPTImportError(f"conversation mapping is empty or invalid: {conversation_id}")
-    current_node = raw.get("current_node")
-    if not isinstance(current_node, str) or current_node not in mapping:
-        raise ChatGPTImportError(f"current_node does not resolve: {conversation_id}")
-
-    parents: dict[str, str | None] = {}
-    messages = 0
-    warnings: list[tuple[str, dict[str, Any]]] = []
-    for mapping_key, node in mapping.items():
-        if not isinstance(mapping_key, str) or not isinstance(node, dict):
-            raise ChatGPTImportError(f"invalid mapping entry: {conversation_id}")
-        if node.get("id") != mapping_key:
-            raise ChatGPTImportError(f"node id mismatch: {conversation_id}/{mapping_key}")
-        parent = node.get("parent")
-        if parent is not None and (not isinstance(parent, str) or parent not in mapping):
-            raise ChatGPTImportError(f"parent does not resolve: {conversation_id}/{mapping_key}")
-        parents[mapping_key] = parent
-        message = node.get("message")
-        if message is not None:
-            if not isinstance(message, dict) or message.get("id") != mapping_key:
-                raise ChatGPTImportError(f"message id mismatch: {conversation_id}/{mapping_key}")
-            messages += 1
-        if "children" in node:
-            children = node["children"]
-            if not isinstance(children, list):
-                raise ChatGPTImportError(
-                    f"node children are invalid: {conversation_id}/{mapping_key}"
-                )
-            for child in children:
-                if not isinstance(child, str) or child not in mapping:
-                    warnings.append(("child_does_not_resolve", {"node_id": mapping_key}))
-                elif mapping[child].get("parent") != mapping_key:
-                    warnings.append(("child_parent_disagreement", {"node_id": mapping_key}))
-
-    state: dict[str, int] = {}
-
-    def visit(node_id: str) -> None:
-        status = state.get(node_id, 0)
-        if status == 1:
-            raise ChatGPTImportError(f"cycle in conversation graph: {conversation_id}")
-        if status == 2:
-            return
-        state[node_id] = 1
-        parent = parents[node_id]
-        if parent is not None:
-            visit(parent)
-        state[node_id] = 2
-
-    for node_id in mapping:
-        visit(node_id)
-
-    roots = tuple(node_id for node_id, parent in parents.items() if parent is None)
-    if len(roots) != 1:
-        warnings.append(("root_count_anomaly", {"root_count": len(roots)}))
-    current_children = sum(parent == current_node for parent in parents.values())
-    if current_children:
-        warnings.append(
-            ("current_node_not_leaf", {"derived_child_count": current_children})
-        )
-
-    branch_reversed: list[str] = []
-    cursor: str | None = current_node
-    while cursor is not None:
-        branch_reversed.append(cursor)
-        cursor = parents[cursor]
-    return _ValidatedConversation(
-        native_id=conversation_id,
-        current_node=current_node,
-        current_branch=tuple(reversed(branch_reversed)),
-        node_count=len(mapping),
-        message_count=messages,
-        warnings=tuple(warnings),
-    )
-
-
-def _write_staging_ndjson(
-    *,
-    evidence_root: Path,
-    shard_names: Iterable[str],
-    temporary_file: BinaryIO | None,
-    source_context: dict[str, str] | None = None,
-) -> tuple[int, int, int, int]:
-    seen_conversations: dict[str, str] = {}
-    conversations = nodes = messages = warnings = 0
-    for shard_name in shard_names:
-        try:
-            with (evidence_root / shard_name).open("r", encoding="utf-8") as handle:
-                shard = json.load(handle)
-        except (OSError, json.JSONDecodeError) as error:
-            raise ChatGPTImportError(f"cannot read conversation shard {shard_name}: {error}") from error
-        if not isinstance(shard, list):
-            raise ChatGPTImportError(f"conversation shard is not an array: {shard_name}")
-        for array_index, raw in enumerate(shard):
-            validated = _validate_conversation(raw, shard_name, array_index)
-            raw_sha256 = _json_hash(raw)
-            prior = seen_conversations.get(validated.native_id)
-            if prior is not None:
-                detail = "different payload" if prior != raw_sha256 else "duplicate payload"
-                raise ChatGPTImportError(
-                    f"duplicate conversation native id ({detail}): {validated.native_id}"
-                )
-            seen_conversations[validated.native_id] = raw_sha256
-            envelope = {
-                "schema_version": 2,
-                "record_type": "chatgpt_official_conversation",
-                "native_id": validated.native_id,
-                "raw_sha256": raw_sha256,
-                "provenance": {
-                    **(source_context or {}),
-                    "source_file": shard_name,
-                    "array_index": array_index,
-                },
-                "raw": raw,
-            }
-            if temporary_file is not None:
-                temporary_file.write(_canonical_json(envelope).encode("utf-8"))
-                temporary_file.write(b"\n")
-            conversations += 1
-            nodes += validated.node_count
-            messages += validated.message_count
-            warnings += len(validated.warnings)
-    if temporary_file is not None:
-        temporary_file.flush()
-        os.fsync(temporary_file.fileno())
-    return conversations, nodes, messages, warnings
 
 
 def _record_kind_for_file(path: str) -> str:
@@ -611,41 +197,6 @@ def _write_source_records_ndjson(
     return line_number
 
 
-def _integer_id(database: Any, table: str, key_column: str, key: str) -> int:
-    row = database.execute(
-        f"SELECT id FROM {table} WHERE {key_column} = ?", (key,)
-    ).fetchone()
-    assert row is not None
-    return int(row[0])
-
-
-def _message_text(message: dict[str, Any]) -> str:
-    content = message.get("content")
-    if not isinstance(content, dict):
-        return ""
-    fragments: list[str] = []
-    text = content.get("text")
-    if isinstance(text, str):
-        fragments.append(text)
-    parts = content.get("parts")
-    if isinstance(parts, list):
-        for part in parts:
-            if isinstance(part, str):
-                fragments.append(part)
-            elif isinstance(part, dict) and isinstance(part.get("text"), str):
-                fragments.append(part["text"])
-    return "\n".join(fragments)
-
-
-@dataclass(frozen=True, slots=True)
-class _AssetResolution:
-    normalized: str | None
-    status: str
-    method: str | None
-    observation_id: int | None
-    candidates: tuple[str, ...]
-
-
 class _AssetResolver:
     def __init__(self, observations: dict[str, int]) -> None:
         self._observations = observations
@@ -709,64 +260,6 @@ def _load_asset_friendly_names(evidence_root: Path) -> dict[str, str]:
     return names
 
 
-def _copy_to_content_store(
-    *, source: Path, output_root: Path, sha256: str, size_bytes: int
-) -> str:
-    relative = Path("assets") / "sha256" / sha256[:2] / sha256
-    target = output_root / relative
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    def verify_target() -> None:
-        if target.stat().st_size != size_bytes or _file_hash(target) != sha256:
-            raise ChatGPTImportError(f"content-addressed asset conflict: {relative.as_posix()}")
-
-    if target.exists():
-        if not target.is_file():
-            raise ChatGPTImportError(f"content-addressed asset is not a file: {relative.as_posix()}")
-        verify_target()
-        return relative.as_posix()
-
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{sha256}.", suffix=".tmp", dir=target.parent
-    )
-    temporary = Path(temporary_name)
-    try:
-        digest = hashlib.sha256()
-        copied = 0
-        with source.open("rb") as input_file, os.fdopen(descriptor, "wb") as output_file:
-            for chunk in iter(lambda: input_file.read(1024 * 1024), b""):
-                output_file.write(chunk)
-                digest.update(chunk)
-                copied += len(chunk)
-            output_file.flush()
-            os.fsync(output_file.fileno())
-        if copied != size_bytes or digest.hexdigest() != sha256:
-            raise ChatGPTImportError(f"asset changed while copying: {source.name}")
-        try:
-            os.link(temporary, target)
-        except FileExistsError:
-            pass
-        verify_target()
-    finally:
-        temporary.unlink(missing_ok=True)
-    return relative.as_posix()
-
-
-def _publish_no_clobber(staging: Path, target: Path, expected_sha256: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        if not target.is_file() or _file_hash(target) != expected_sha256:
-            raise ChatGPTImportError(f"published artifact conflict: {target.name}")
-        staging.unlink()
-        return
-    try:
-        os.link(staging, target)
-    except FileExistsError:
-        if not target.is_file() or _file_hash(target) != expected_sha256:
-            raise ChatGPTImportError(f"published artifact conflict: {target.name}")
-    staging.unlink()
-
-
 def _verify_snapshot_assets(database: Any, *, snapshot_id: int, output_root: Path) -> None:
     rows = database.execute(
         """SELECT DISTINCT a.sha256, a.size_bytes, a.storage_path
@@ -804,91 +297,6 @@ def _verify_snapshot_assets(database: Any, *, snapshot_id: int, output_root: Pat
             or _file_hash(resolved_path) != sha256
         ):
             raise ChatGPTImportError(f"existing snapshot has a missing or changed CAS asset: {sha256}")
-
-
-def _canonical_state_row_digests(rows: Iterable[Any]) -> tuple[str, ...]:
-    digests: list[str] = []
-    for row in rows:
-        canonical_row = _canonical_json({key: row[key] for key in row.keys()})
-        digests.append(hashlib.sha256(canonical_row.encode("utf-8")).hexdigest())
-    return tuple(sorted(digests))
-
-
-def _snapshot_state_digest(database: Any, *, snapshot_id: int) -> tuple[str, dict[str, int]]:
-    sections: list[dict[str, Any]] = []
-    counts: dict[str, int] = {}
-    for table in _SNAPSHOT_DIRECT_STATE_TABLES:
-        row_digests = _canonical_state_row_digests(
-            database.execute(f"SELECT * FROM {table} WHERE snapshot_id = ?", (snapshot_id,))
-        )
-        counts[table] = len(row_digests)
-        sections.append({"name": table, "row_sha256": row_digests})
-    for name, query in _SNAPSHOT_RELATED_STATE_QUERIES:
-        row_digests = _canonical_state_row_digests(
-            database.execute(query, (snapshot_id,) * query.count("?"))
-        )
-        counts[name] = len(row_digests)
-        sections.append({"name": name, "row_sha256": row_digests})
-    payload = {
-        "digest_format": "snapshot-state-v1",
-        "schema_version": DATABASE_SCHEMA_VERSION,
-        "sections": sections,
-    }
-    return _json_hash(payload), counts
-
-
-def _store_snapshot_state_digest(database: Any, *, snapshot_id: int) -> None:
-    state_sha256, counts = _snapshot_state_digest(database, snapshot_id=snapshot_id)
-    database.execute(
-        """INSERT INTO snapshot_state_digests
-               (snapshot_id, algorithm, state_sha256, details_json)
-             VALUES (?, 'sha256-canonical-json-v1', ?, ?)
-             ON CONFLICT(snapshot_id) DO UPDATE SET
-                 algorithm = excluded.algorithm,
-                 state_sha256 = excluded.state_sha256,
-                 details_json = excluded.details_json""",
-        (
-            snapshot_id,
-            state_sha256,
-            _canonical_json(
-                {
-                    "digest_format": "snapshot-state-v1",
-                    "schema_version": DATABASE_SCHEMA_VERSION,
-                    "section_row_counts": counts,
-                }
-            ),
-        ),
-    )
-
-
-def _store_source_snapshot_state_digests(database: Any, *, source_id: int) -> None:
-    for row in database.execute(
-        "SELECT id FROM snapshots WHERE source_id = ? ORDER BY captured_at_us, snapshot_key",
-        (source_id,),
-    ):
-        _store_snapshot_state_digest(database, snapshot_id=int(row[0]))
-
-
-def _verify_snapshot_state_digest(database: Any, *, snapshot_id: int) -> None:
-    stored = database.execute(
-        """SELECT algorithm, state_sha256, details_json FROM snapshot_state_digests
-             WHERE snapshot_id = ?""",
-        (snapshot_id,),
-    ).fetchone()
-    if stored is None or stored["algorithm"] != "sha256-canonical-json-v1":
-        raise ChatGPTImportError("snapshot state digest is missing or unsupported")
-    actual, counts = _snapshot_state_digest(database, snapshot_id=snapshot_id)
-    if actual != stored["state_sha256"]:
-        raise ChatGPTImportError("snapshot state digest changed")
-    expected_details = _canonical_json(
-        {
-            "digest_format": "snapshot-state-v1",
-            "schema_version": DATABASE_SCHEMA_VERSION,
-            "section_row_counts": counts,
-        }
-    )
-    if stored["details_json"] != expected_details:
-        raise ChatGPTImportError("snapshot state digest details changed")
 
 
 def _verify_message_fts_integrity(database: Any) -> None:
@@ -1188,13 +596,6 @@ def _verify_snapshot_invariants(database: Any, *, snapshot_id: int) -> None:
         raise ChatGPTImportError("snapshot completeness claims changed or are incomplete")
 
 
-def _stored_path(path: Path, output_root: Path) -> str:
-    try:
-        return path.resolve().relative_to(output_root.resolve()).as_posix()
-    except ValueError:
-        return str(path.resolve())
-
-
 def _insert_physical_assets(
     database: Any,
     *,
@@ -1213,44 +614,12 @@ def _insert_physical_assets(
             or not evidence_path.endswith(".dat")
         ):
             continue
-        sha256 = entry.get("sha256")
-        size_bytes = entry.get("size")
-        if not isinstance(sha256, str) or not isinstance(size_bytes, int):
-            raise ChatGPTImportError(f"asset manifest entry is incomplete: {evidence_path}")
-        storage_path = _copy_to_content_store(
-            source=evidence_root / evidence_path,
-            output_root=output_root,
-            sha256=sha256,
-            size_bytes=size_bytes,
-        )
-        database.execute(
-            """INSERT INTO assets (sha256, size_bytes, storage_path)
-                 VALUES (?, ?, ?) ON CONFLICT(sha256) DO NOTHING""",
-            (sha256, size_bytes, storage_path),
-        )
-        asset_row = database.execute(
-            "SELECT id, size_bytes, storage_path FROM assets WHERE sha256 = ?", (sha256,)
-        ).fetchone()
-        assert asset_row is not None
-        if asset_row["size_bytes"] != size_bytes or asset_row["storage_path"] != storage_path:
-            raise ChatGPTImportError(f"content asset identity conflict: {sha256}")
-        cursor = database.execute(
-            """INSERT INTO asset_observations
-                   (snapshot_id, asset_id, evidence_path, sha256, size_bytes,
-                    declared_name, observation_kind, raw_json)
-                 VALUES (?, ?, ?, ?, ?, ?, 'physical_export_file', ?)""",
-            (
-                snapshot_id,
-                asset_row["id"],
-                evidence_path,
-                sha256,
-                size_bytes,
-                friendly_names.get(evidence_path)
-                or friendly_names.get(evidence_path[:-4]),
-                _canonical_json(entry),
+        observations[evidence_path] = insert_asset(
+            database, entry=entry, evidence_root=evidence_root, output_root=output_root,
+            snapshot_id=snapshot_id, declared_name=(
+                friendly_names.get(evidence_path) or friendly_names.get(evidence_path[:-4])
             ),
         )
-        observations[evidence_path] = int(cursor.lastrowid)
     return _AssetResolver(observations)
 
 
@@ -1455,97 +824,6 @@ def _build_snapshot_claims(
     }
 
 
-def _extract_message_asset_references(
-    message: dict[str, Any],
-) -> tuple[tuple[str, str, dict[str, Any]], ...]:
-    references: list[tuple[str, str, dict[str, Any]]] = []
-
-    def walk(value: Any, path: str) -> None:
-        if isinstance(value, dict):
-            for key, item in value.items():
-                item_path = f"{path}.{key}"
-                if key.endswith("asset_pointer"):
-                    if isinstance(item, str):
-                        references.append((key, item, {"path": item_path, "value": item}))
-                        continue
-                    if isinstance(item, dict) and isinstance(item.get("asset_pointer"), str):
-                        references.append(
-                            (key, item["asset_pointer"], {"path": item_path, "value": item})
-                        )
-                        continue
-                if key == "frames_asset_pointers" and isinstance(item, list):
-                    for index, pointer in enumerate(item):
-                        if isinstance(pointer, str):
-                            references.append(
-                                (
-                                    "frames_asset_pointer",
-                                    pointer,
-                                    {"path": f"{item_path}[{index}]", "value": pointer},
-                                )
-                            )
-                    continue
-                if key == "asset_pointer_links" and isinstance(item, list):
-                    for index, pointer in enumerate(item):
-                        if isinstance(pointer, str):
-                            references.append(
-                                (
-                                    "asset_pointer_link",
-                                    pointer,
-                                    {"path": f"{item_path}[{index}]", "value": pointer},
-                                )
-                            )
-                    continue
-                walk(item, item_path)
-        elif isinstance(value, list):
-            for index, item in enumerate(value):
-                walk(item, f"{path}[{index}]")
-
-    walk(message.get("content"), "content")
-    metadata = message.get("metadata")
-    if isinstance(metadata, dict):
-        walk(metadata.get("content_references"), "metadata.content_references")
-    attachments = metadata.get("attachments") if isinstance(metadata, dict) else None
-    if isinstance(attachments, list):
-        for index, attachment in enumerate(attachments):
-            if not isinstance(attachment, dict):
-                continue
-            key = "file_id" if isinstance(attachment.get("file_id"), str) else "id"
-            reference = attachment.get(key)
-            if isinstance(reference, str):
-                references.append(
-                    (
-                        f"attachment_{key}",
-                        reference,
-                        {"path": f"metadata.attachments[{index}]", "value": attachment},
-                    )
-                )
-    return tuple(references)
-
-
-def _record_diagnostic(
-    database: Any,
-    *,
-    import_run_id: str,
-    snapshot_id: int,
-    conversation_identity_id: int | None,
-    code: str,
-    details: dict[str, Any],
-) -> None:
-    database.execute(
-        """INSERT INTO diagnostics
-               (import_run_id, snapshot_id, conversation_identity_id,
-                severity, code, details_json)
-             VALUES (?, ?, ?, 'warning', ?, ?)""",
-        (
-            import_run_id,
-            snapshot_id,
-            conversation_identity_id,
-            code,
-            _canonical_json(details),
-        ),
-    )
-
-
 def _load_library_records(evidence_root: Path) -> tuple[dict[str, Any], ...]:
     path = evidence_root / "library_files.json"
     if not path.is_file():
@@ -1709,430 +987,6 @@ def _insert_library_records(
                     },
                 )
     return warnings
-
-
-def _insert_identity(
-    database: Any,
-    *,
-    table: str,
-    identity_key: str,
-    native_id: str,
-    source_id: int | None = None,
-    conversation_identity_id: int | None = None,
-) -> int:
-    if table == "conversation_identities":
-        database.execute(
-            """INSERT OR IGNORE INTO conversation_identities
-                   (source_id, identity_key, native_id) VALUES (?, ?, ?)""",
-            (source_id, identity_key, native_id),
-        )
-    else:
-        database.execute(
-            f"""INSERT OR IGNORE INTO {table}
-                    (conversation_identity_id, identity_key, native_id)
-                  VALUES (?, ?, ?)""",
-            (conversation_identity_id, identity_key, native_id),
-        )
-    row = database.execute(
-        f"SELECT * FROM {table} WHERE identity_key = ?", (identity_key,)
-    ).fetchone()
-    assert row is not None
-    if table == "conversation_identities":
-        if row["source_id"] != source_id or row["native_id"] != native_id:
-            raise ChatGPTImportError("conversation identity conflict")
-    elif (
-        row["conversation_identity_id"] != conversation_identity_id
-        or row["native_id"] != native_id
-    ):
-        raise ChatGPTImportError(f"{table} identity conflict")
-    return int(row["id"])
-
-
-def _insert_source_records(
-    database: Any, *, snapshot_id: int, source_records_path: Path
-) -> dict[tuple[str, str], int]:
-    records: dict[tuple[str, str], int] = {}
-    with source_records_path.open("r", encoding="utf-8") as source_records:
-        for line in source_records:
-            envelope = json.loads(line)
-            provenance = envelope["provenance"]
-            cursor = database.execute(
-                """INSERT INTO source_records
-                       (snapshot_id, record_kind, provider_record_kind, record_scope,
-                        native_id, source_file_path,
-                        array_index, json_pointer, raw_sha256, raw_json,
-                        ndjson_line_number)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    snapshot_id,
-                    envelope["record_kind"],
-                    envelope["provider_record_kind"],
-                    envelope["record_scope"],
-                    envelope.get("native_id"),
-                    provenance["source_file"],
-                    provenance.get("array_index"),
-                    provenance["json_pointer"],
-                    envelope["raw_sha256"],
-                    _canonical_json(envelope["raw"]),
-                    provenance["line_number"],
-                ),
-            )
-            records[(provenance["source_file"], provenance["json_pointer"])] = int(
-                cursor.lastrowid
-            )
-    return records
-
-
-def _json_pointer_component(value: str) -> str:
-    return value.replace("~", "~0").replace("/", "~1")
-
-
-def _insert_conversation(
-    database: Any,
-    *,
-    envelope: dict[str, Any],
-    source_id: int,
-    snapshot_id: int,
-    identity_scope: str,
-    import_run_id: str,
-    asset_resolver: _AssetResolver,
-    source_records: dict[tuple[str, str], int],
-) -> int:
-    raw = envelope["raw"]
-    validated = _validate_conversation(
-        raw, envelope["provenance"]["source_file"], envelope["provenance"]["array_index"]
-    )
-    prefix = _identity_prefix(identity_scope, validated.native_id)
-    conversation_identity_id = _insert_identity(
-        database,
-        table="conversation_identities",
-        identity_key=prefix,
-        native_id=validated.native_id,
-        source_id=source_id,
-    )
-    source_file = envelope["provenance"]["source_file"]
-    array_index = envelope["provenance"]["array_index"]
-    source_record_id = source_records[(source_file, f"/{array_index}")]
-
-    node_ids: dict[str, int] = {}
-    message_ids: dict[str, int] = {}
-    mapping = raw["mapping"]
-    for node_native_id, node in mapping.items():
-        node_key = f"{prefix}/nodes/{node_native_id}"
-        node_ids[node_native_id] = _insert_identity(
-            database,
-            table="node_identities",
-            identity_key=node_key,
-            native_id=node_native_id,
-            conversation_identity_id=conversation_identity_id,
-        )
-        message = node.get("message")
-        if message is not None:
-            message_key = f"{prefix}/messages/{message['id']}"
-            message_ids[message["id"]] = _insert_identity(
-                database,
-                table="message_identities",
-                identity_key=message_key,
-                native_id=message["id"],
-                conversation_identity_id=conversation_identity_id,
-            )
-
-    conversation_raw_json = _canonical_json(raw)
-    database.execute(
-        """INSERT INTO conversation_versions
-               (conversation_identity_id, raw_sha256, raw_json, unknown_json,
-                title, create_time, update_time)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(conversation_identity_id, raw_sha256) DO NOTHING""",
-        (
-            conversation_identity_id,
-            envelope["raw_sha256"],
-            conversation_raw_json,
-            _unknown(raw, CONVERSATION_KNOWN_FIELDS),
-            raw.get("title"),
-            raw.get("create_time"),
-            raw.get("update_time"),
-        ),
-    )
-    conversation_version = database.execute(
-        """SELECT id, raw_json FROM conversation_versions
-             WHERE conversation_identity_id = ? AND raw_sha256 = ?""",
-        (conversation_identity_id, envelope["raw_sha256"]),
-    ).fetchone()
-    assert conversation_version is not None
-    if conversation_version["raw_json"] != conversation_raw_json:
-        raise ChatGPTImportError("conversation version hash collision")
-    conversation_cursor = database.execute(
-        """INSERT INTO conversation_observations
-               (snapshot_id, conversation_identity_id, conversation_version_id,
-                source_record_id, current_node_identity_key)
-             VALUES (?, ?, ?, ?, ?)""",
-        (
-            snapshot_id,
-            conversation_identity_id,
-            conversation_version["id"],
-            source_record_id,
-            f"{prefix}/nodes/{validated.current_node}",
-        ),
-    )
-    conversation_observation_id = int(conversation_cursor.lastrowid)
-
-    for node_native_id, node in mapping.items():
-        message = node.get("message")
-        message_identity_id = None if message is None else message_ids[message["id"]]
-        parent = node.get("parent")
-        node_raw_json = _canonical_json(node)
-        node_raw_sha256 = _json_hash(node)
-        database.execute(
-            """INSERT INTO node_versions
-                   (node_identity_id, raw_sha256, raw_json, unknown_json,
-                    declared_children_json)
-                 VALUES (?, ?, ?, ?, ?)
-                 ON CONFLICT(node_identity_id, raw_sha256) DO NOTHING""",
-            (
-                node_ids[node_native_id],
-                node_raw_sha256,
-                node_raw_json,
-                _unknown(node, NODE_KNOWN_FIELDS),
-                _canonical_json(node["children"]) if "children" in node else None,
-            ),
-        )
-        node_version = database.execute(
-            """SELECT id, raw_json FROM node_versions
-                 WHERE node_identity_id = ? AND raw_sha256 = ?""",
-            (node_ids[node_native_id], node_raw_sha256),
-        ).fetchone()
-        assert node_version is not None
-        if node_version["raw_json"] != node_raw_json:
-            raise ChatGPTImportError("node version hash collision")
-        node_pointer = (
-            f"/{array_index}/mapping/{_json_pointer_component(node_native_id)}"
-        )
-        node_cursor = database.execute(
-            """INSERT INTO node_observations
-                   (snapshot_id, node_identity_id, node_version_id, source_record_id,
-                    json_pointer, parent_node_identity_id, message_identity_id)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (
-                snapshot_id,
-                node_ids[node_native_id],
-                node_version["id"],
-                source_record_id,
-                node_pointer,
-                None if parent is None else node_ids[parent],
-                message_identity_id,
-            ),
-        )
-        node_observation_id = int(node_cursor.lastrowid)
-        if message is not None:
-            author = message.get("author") if isinstance(message.get("author"), dict) else {}
-            content = message.get("content") if isinstance(message.get("content"), dict) else {}
-            message_raw_json = _canonical_json(message)
-            message_raw_sha256 = _json_hash(message)
-            database.execute(
-                """INSERT INTO message_versions
-                       (message_identity_id, raw_sha256,
-                        raw_json, unknown_json, author_role, author_name, content_type,
-                        create_time, update_time, status, recipient)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                     ON CONFLICT(message_identity_id, raw_sha256) DO NOTHING""",
-                (
-                    message_identity_id,
-                    message_raw_sha256,
-                    message_raw_json,
-                    _unknown(message, MESSAGE_KNOWN_FIELDS),
-                    author.get("role"),
-                    author.get("name"),
-                    content.get("content_type"),
-                    message.get("create_time"),
-                    message.get("update_time"),
-                    message.get("status"),
-                    message.get("recipient"),
-                ),
-            )
-            message_version = database.execute(
-                """SELECT id, raw_json FROM message_versions
-                     WHERE message_identity_id = ? AND raw_sha256 = ?""",
-                (message_identity_id, message_raw_sha256),
-            ).fetchone()
-            assert message_version is not None
-            if message_version["raw_json"] != message_raw_json:
-                raise ChatGPTImportError("message version hash collision")
-            message_version_id = int(message_version["id"])
-            message_pointer = f"{node_pointer}/message"
-            message_cursor = database.execute(
-                """INSERT INTO message_observations
-                       (snapshot_id, message_identity_id, message_version_id,
-                        node_observation_id, source_record_id, json_pointer)
-                     VALUES (?, ?, ?, ?, ?, ?)""",
-                (
-                    snapshot_id,
-                    message_identity_id,
-                    message_version_id,
-                    node_observation_id,
-                    source_record_id,
-                    message_pointer,
-                ),
-            )
-            message_observation_id = int(message_cursor.lastrowid)
-            database.execute(
-                """INSERT INTO search_documents
-                       (document_kind, message_version_id, group_message_version_id,
-                        identity_key, author_role, content_type, content)
-                     VALUES ('conversation_message', ?, NULL, ?, ?, ?, ?)
-                     ON CONFLICT(message_version_id) DO NOTHING""",
-                (
-                    message_version_id,
-                    f"{prefix}/messages/{message['id']}",
-                    author.get("role"),
-                    content.get("content_type"),
-                    _message_text(message),
-                ),
-            )
-            search_document = database.execute(
-                """SELECT document_kind, identity_key, author_role, content_type, content
-                     FROM search_documents
-                     WHERE message_version_id = ?""",
-                (message_version_id,),
-            ).fetchone()
-            assert search_document is not None
-            if tuple(search_document) != (
-                "conversation_message",
-                f"{prefix}/messages/{message['id']}",
-                author.get("role"),
-                content.get("content_type"),
-                _message_text(message),
-            ):
-                raise ChatGPTImportError("search document conflict")
-            for ordinal, (kind, reference, raw_reference) in enumerate(
-                _extract_message_asset_references(message)
-            ):
-                resolution = asset_resolver.resolve(reference)
-                database.execute(
-                    """INSERT INTO message_asset_refs
-                           (snapshot_id, message_observation_id, ordinal, reference_kind,
-                            reference_value, normalized_reference, asset_observation_id,
-                            resolution_status, resolution_method, candidate_count,
-                            candidates_json, raw_json)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        snapshot_id,
-                        message_observation_id,
-                        ordinal,
-                        kind,
-                        reference,
-                        resolution.normalized,
-                        resolution.observation_id,
-                        resolution.status,
-                        resolution.method,
-                        len(resolution.candidates),
-                        _canonical_json(resolution.candidates),
-                        _canonical_json(raw_reference),
-                    ),
-                )
-                if resolution.status != "resolved":
-                    _record_diagnostic(
-                        database,
-                        import_run_id=import_run_id,
-                        snapshot_id=snapshot_id,
-                        conversation_identity_id=conversation_identity_id,
-                        code=f"asset_reference_{resolution.status}",
-                        details={
-                            "message_id": message["id"],
-                            "reference_kind": kind,
-                            "normalized_reference": resolution.normalized,
-                            "candidates": resolution.candidates,
-                        },
-                    )
-
-    for depth, node_native_id in enumerate(validated.current_branch):
-        database.execute(
-            """INSERT INTO current_branch_nodes
-                   (snapshot_id, conversation_identity_id, conversation_observation_id,
-                    node_identity_id, depth)
-                 VALUES (?, ?, ?, ?, ?)""",
-            (
-                snapshot_id,
-                conversation_identity_id,
-                conversation_observation_id,
-                node_ids[node_native_id],
-                depth,
-            ),
-        )
-    for code, details in validated.warnings:
-        _record_diagnostic(
-            database,
-            import_run_id=import_run_id,
-            snapshot_id=snapshot_id,
-            conversation_identity_id=conversation_identity_id,
-            code=code,
-            details=details,
-        )
-    asset_warnings = database.execute(
-        """SELECT count(*) FROM diagnostics
-             WHERE import_run_id = ? AND conversation_identity_id = ?
-               AND code LIKE 'asset_reference_%'""",
-        (import_run_id, conversation_identity_id),
-    ).fetchone()[0]
-    return int(asset_warnings)
-
-
-def _record_source_absences(
-    database: Any, *, source_id: int
-) -> None:
-    queries = {
-        "conversation": """SELECT ci.identity_key FROM conversation_observations cv
-                              JOIN conversation_identities ci
-                                ON ci.id = cv.conversation_identity_id
-                             WHERE cv.snapshot_id = ?""",
-        "node": """SELECT ni.identity_key FROM node_observations nv
-                      JOIN node_identities ni ON ni.id = nv.node_identity_id
-                     WHERE nv.snapshot_id = ?""",
-        "message": """SELECT mi.identity_key FROM message_observations mv
-                         JOIN message_identities mi ON mi.id = mv.message_identity_id
-                        WHERE mv.snapshot_id = ?""",
-        "group_thread": """SELECT gi.identity_key FROM group_thread_observations go
-                                JOIN group_thread_identities gi
-                                  ON gi.id = go.group_thread_identity_id
-                               WHERE go.snapshot_id = ?""",
-        "group_message": """SELECT gi.identity_key FROM group_message_observations go
-                                 JOIN group_message_identities gi
-                                   ON gi.id = go.group_message_identity_id
-                                WHERE go.snapshot_id = ?""",
-        "asset": """SELECT 'asset:sha256:' || a.sha256 FROM asset_observations ao
-                        JOIN assets a ON a.id = ao.asset_id
-                       WHERE ao.snapshot_id = ?""",
-    }
-    database.execute("DELETE FROM source_absences WHERE source_id = ?", (source_id,))
-    snapshots = tuple(
-        int(row[0])
-        for row in database.execute(
-            """SELECT id FROM snapshots WHERE source_id = ?
-                 ORDER BY captured_at_us, snapshot_key""",
-            (source_id,),
-        )
-    )
-    for kind, query in queries.items():
-        last_present_snapshot: dict[str, int] = {}
-        for snapshot_id in snapshots:
-            current = {str(row[0]) for row in database.execute(query, (snapshot_id,))}
-            database.executemany(
-                """INSERT INTO source_absences
-                       (source_id, snapshot_id, prior_snapshot_id, entity_kind, identity_key)
-                     VALUES (?, ?, ?, ?, ?)""",
-                (
-                    (
-                        source_id,
-                        snapshot_id,
-                        last_present_snapshot[identity_key],
-                        kind,
-                        identity_key,
-                    )
-                    for identity_key in sorted(last_present_snapshot.keys() - current)
-                ),
-            )
-            for identity_key in current:
-                last_present_snapshot[identity_key] = snapshot_id
 
 
 def _load_group_chats(evidence_root: Path) -> tuple[dict[str, Any], ...]:
@@ -2810,15 +1664,17 @@ def import_chatgpt_export(
                 asset_reference_warnings = 0
                 with temporary_path.open("r", encoding="utf-8") as staged:
                     for line in staged:
-                        asset_reference_warnings += _insert_conversation(
-                            database,
-                            envelope=json.loads(line),
-                            source_id=source_id,
-                            snapshot_id=snapshot_id,
-                            identity_scope=identity_scope,
-                            import_run_id=import_run_id,
-                            asset_resolver=asset_resolver,
-                            source_records=source_records,
+                        envelope = json.loads(line)
+                        provenance = envelope["provenance"]
+                        conversation = decode_chatgpt_conversation(
+                            envelope["raw"], provenance["source_file"], provenance["array_index"]
+                        )
+                        asset_reference_warnings += insert_conversation(
+                            database, conversation=conversation, source_id=source_id,
+                            snapshot_id=snapshot_id, import_run_id=import_run_id,
+                            identity_key=_identity_prefix(identity_scope, conversation.native_id),
+                            resolve_asset=asset_resolver.resolve, source_records=source_records,
+                            escape_ids=False, error_type=ChatGPTImportError,
                         )
                 group_threads, group_messages, group_warnings = _insert_group_chats(
                     database,
@@ -2913,6 +1769,8 @@ def import_chatgpt_export(
             source_temporary_path.unlink(missing_ok=True)
     except ChatGPTImportError:
         raise
+    except ArchiveImportError as error:
+        raise ChatGPTImportError(str(error)) from error
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
         raise ChatGPTImportError(f"ChatGPT import failed: {error}") from error
     finally:

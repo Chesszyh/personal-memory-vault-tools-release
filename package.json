@@ -2,6 +2,13 @@
   "name": "personal-memory-vault-reader-tests",
   "private": true,
   "type": "module",
-  "scripts": {"test:reader": "playwright test"},
-  "devDependencies": {"@playwright/test": "1.64.1"}
+  "scripts": {
+    "test:reader": "playwright test",
+    "build:page-vendor": "node scripts/build-page-vendor.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1",
+    "esbuild": "0.28.2",
+    "yjs": "13.6.33"
+  }
 }

@@ -3,6 +3,7 @@ import http.client
 from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -102,8 +103,9 @@ class LocalHTTPTests(unittest.TestCase):
             headers = [('Host', f'127.0.0.1:{server.server_port}')]
             for content_type in ('text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data'):
                 with self.subTest(path=path, content_type=content_type):
-                    status, _, _ = self.request(server, 'POST', path, headers, content_type=content_type)
+                    status, response_headers, _ = self.request(server, 'POST', path, headers, content_type=content_type)
                     self.assertIn(status, (400, 415))
+                    self.assertEqual(response_headers['Connection'], 'close')
             status, response_headers, _ = self.request(server, 'OPTIONS', path, headers + [
                 ('Origin', 'https://untrusted.invalid'), ('Access-Control-Request-Method', 'POST'),
                 ('Access-Control-Request-Headers', 'content-type')])
@@ -121,6 +123,22 @@ class LocalHTTPTests(unittest.TestCase):
             self.assertEqual(status, 500)
             self.assertNotIn(secret.encode(), body)
             self.assertNotIn(str(self.vault).encode(), body)
+
+    def test_reader_writes_report_invalid_input_and_unexpected_database_errors(self):
+        reader = self.servers[0]
+        headers = [('Host', f'127.0.0.1:{reader.server_port}')]
+        path = '/api/bookmarks'
+        status, _, body = self.request(reader, 'POST', path, headers, body=b'{"source_id":[]}')
+        self.assertEqual(status, 400)
+        self.assertIn('source_id', json.loads(body)['error']['message'])
+
+        repository = reader.RequestHandlerClass.reader_repository
+        secret = 'synthetic database error ' + str(self.vault)
+        with patch.object(repository, 'citation', side_effect=sqlite3.OperationalError(secret)):
+            status, _, body = self.request(reader, 'POST', path, headers, body=b'{"source_id":1}')
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(body)['error']['code'], 'internal_error')
+        self.assertNotIn(secret.encode(), body)
 
     def test_default_http_port_uses_browser_origin_serialization(self):
         for server in self.servers:

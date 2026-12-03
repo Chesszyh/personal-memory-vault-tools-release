@@ -57,3 +57,26 @@ test('replacement shortcuts fill the target and require an effective date before
   ]);
   expect(sent[0]).toMatchObject({other_id:'memc_synthetic_target',relation:'supersedes',effective_from:'2026-10-29'});
 });
+
+test('automatic memory can be corrected, paused, and restored without candidate review', async ({page, serverURL}) => {
+  await page.goto(serverURL);
+  await page.getByRole('button', {name:'自动记忆', exact:true}).click();
+  const dialog = page.getByRole('dialog', {name:'自动记忆'});
+  await expect(dialog.getByText('回答风格偏好为直接简明。')).toBeVisible();
+  await expect(dialog.getByRole('link', {name:/中文归档/})).toHaveAttribute('href', /\?source=\d+$/);
+  await dialog.getByText('修改记忆', {exact:true}).click();
+  await dialog.getByLabel('记忆表述').fill('回答时请先举例。');
+  await dialog.getByRole('button', {name:'保存纠正'}).click();
+  await expect(dialog.getByText('回答时请先举例。')).toBeVisible();
+  await dialog.getByText('修改记忆', {exact:true}).click();
+  await dialog.getByRole('button', {name:'停用记忆'}).click();
+  await expect(dialog.getByText('未找到记忆')).toBeVisible();
+  await dialog.getByLabel('显示历史和停用记忆').check();
+  await expect(dialog.getByText(/已停用/)).toBeVisible();
+  await dialog.getByText('修改记忆', {exact:true}).click();
+  await dialog.getByRole('button', {name:'恢复自动记忆'}).click();
+  await expect(dialog.getByText('回答风格偏好为直接简明。')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dialog).not.toBeVisible();
+  await expect(page.locator('.candidate-card')).toHaveCount(1);
+});

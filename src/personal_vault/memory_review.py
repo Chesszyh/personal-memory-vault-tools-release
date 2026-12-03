@@ -19,6 +19,7 @@ from typing import Any, Mapping, Sequence
 from .local_http import LocalRequestHandler, validate_bind_host
 from .memory_lifecycle import (LifecycleError, capture, current_profile, memory_history,
                                update_lifecycle, relate_memories, undo_lifecycle)
+from .memory_synthesis import MemorySynthesis, SynthesisError
 from .activities import ActivityError, list_activities, activity_evidence
 from .memory_store import (
     MemoryStoreError,
@@ -552,6 +553,14 @@ class _MemoryReviewRequestHandler(LocalRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         try:
             parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path == "/api/memories":
+                query = urllib.parse.parse_qs(parsed.query)
+                self._send_json(MemorySynthesis(self.review_repository.vault_root).recall(
+                    _query_text(query, "q") or "", project=_query_text(query, "project"),
+                    as_of=_query_text(query, "as_of"), memory_id=_query_int(query, "memory_id", None),
+                    history=_query_text(query, "history") == "1", limit=_query_int(query, "limit", 8),
+                ))
+                return
             if parsed.path == '/api/profile':
                 query = urllib.parse.parse_qs(parsed.query)
                 self._send_json(current_profile(vault_root=self.review_repository.vault_root,
@@ -590,8 +599,8 @@ class _MemoryReviewRequestHandler(LocalRequestHandler):
                 self._send_json(self.review_repository.get_candidate(candidate_id))
                 return
             raise MemoryReviewError("local review route was not found", code="not_found", status=HTTPStatus.NOT_FOUND)
-        except (LifecycleError, ActivityError, ValueError, TypeError) as error:
-            self._send_error(MemoryReviewError(str(error) if isinstance(error, (LifecycleError, ActivityError)) else 'invalid request payload', code='invalid_request'))
+        except (LifecycleError, ActivityError, SynthesisError, ValueError, TypeError) as error:
+            self._send_error(MemoryReviewError(str(error) if isinstance(error, (LifecycleError, ActivityError, SynthesisError)) else 'invalid request payload', code='invalid_request'))
         except MemoryReviewError as error:
             self._send_error(error)
         except (BrokenPipeError, ConnectionResetError):
@@ -601,11 +610,38 @@ class _MemoryReviewRequestHandler(LocalRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         try:
-            parsed = urllib.parse.urlsplit(self.path)
             payload = self._read_json()
-            if parsed.path in ('/api/lifecycle', '/api/relations', '/api/undo'):
-                handlers = {'/api/lifecycle': update_lifecycle, '/api/relations': relate_memories, '/api/undo': undo_lifecycle}
-                self._send_json(handlers[parsed.path](vault_root=self.review_repository.vault_root, **payload))
+            parsed = urllib.parse.urlsplit(self.path)
+            vault_root = self.review_repository.vault_root
+            if parsed.path == "/api/memories/corrections":
+                if set(payload) - {"memory_id", "action", "statement"}:
+                    raise SynthesisError("unknown correction fields")
+                self._send_json(MemorySynthesis(vault_root).correct(
+                    payload.get("memory_id"), action=payload.get("action"), statement=payload.get("statement"),
+                ))
+                return
+            if parsed.path == "/api/lifecycle":
+                fields = _lifecycle_fields(
+                    payload,
+                    required=("candidate_id",),
+                    optional=("scope_type", "applicability"),
+                    nullable=("scope_key", "valid_from", "valid_until"),
+                )
+                self._send_json(update_lifecycle(vault_root=vault_root, **fields))
+                return
+            if parsed.path == "/api/relations":
+                fields = _lifecycle_fields(
+                    payload,
+                    required=("candidate_id", "other_id", "relation"),
+                    nullable=("effective_from",),
+                )
+                self._send_json(relate_memories(vault_root=vault_root, **fields))
+                return
+            if parsed.path == "/api/undo":
+                event_id = payload.get("event_id")
+                if payload.keys() != {"event_id"} or type(event_id) is not int or event_id <= 0:
+                    raise MemoryReviewError("expected a positive event_id", code="invalid_request")
+                self._send_json(undo_lifecycle(vault_root=vault_root, event_id=event_id))
                 return
             if parsed.path == "/api/decisions":
                 candidate_ids = payload.get("candidate_ids")
@@ -630,8 +666,8 @@ class _MemoryReviewRequestHandler(LocalRequestHandler):
                 self._send_json(self.review_repository.rebuild(**payload))
                 return
             raise MemoryReviewError("local review route was not found", code="not_found", status=HTTPStatus.NOT_FOUND)
-        except (LifecycleError, ActivityError, ValueError, TypeError) as error:
-            self._send_error(MemoryReviewError(str(error) if isinstance(error, (LifecycleError, ActivityError)) else 'invalid request payload', code='invalid_request'))
+        except (LifecycleError, ActivityError, SynthesisError, ValueError, TypeError) as error:
+            self._send_error(MemoryReviewError(str(error) if isinstance(error, (LifecycleError, ActivityError, SynthesisError)) else 'invalid request payload', code='invalid_request'))
         except MemoryReviewError as error:
             self._send_error(error)
         except (BrokenPipeError, ConnectionResetError):
@@ -667,16 +703,15 @@ class _MemoryReviewRequestHandler(LocalRequestHandler):
     def _read_json(self) -> dict[str, Any]:
         content_type = self.headers.get("Content-Type", "").partition(";")[0].strip().lower()
         if content_type != "application/json":
+            self.close_connection = True
             raise MemoryReviewError("request body must be application/json", code="invalid_content_type", status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
         try:
-            length = int(self.headers.get("Content-Length", "0"))
+            body = self._read_post_body(2 * 1024 * 1024)
         except ValueError as error:
-            raise MemoryReviewError("request content length is invalid", code="invalid_request") from error
-        if not 0 < length <= 2 * 1024 * 1024:
-            raise MemoryReviewError("request body size is invalid", code="invalid_request")
+            raise MemoryReviewError(str(error), code="invalid_request") from error
         try:
-            payload = json.loads(self.rfile.read(length))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            payload = json.loads(body)
+        except (ValueError, RecursionError) as error:
             raise MemoryReviewError("request body is not valid JSON", code="invalid_json") from error
         if not isinstance(payload, dict):
             raise MemoryReviewError("request body must be a JSON object", code="invalid_request")
@@ -694,6 +729,8 @@ class _MemoryReviewRequestHandler(LocalRequestHandler):
 
     def _send_error(self, error: MemoryReviewError, *, extra_headers: Mapping[str, str] | None = None) -> None:
         encoded = json.dumps({"error": {"code": error.code, "message": str(error)}}, ensure_ascii=False).encode("utf-8")
+        if self.close_connection:
+            extra_headers = {**(extra_headers or {}), "Connection": "close"}
         self._send_bytes(encoded, content_type="application/json; charset=utf-8", status=error.status, extra_headers=extra_headers)
 
     def _send_bytes(
@@ -715,6 +752,28 @@ class _MemoryReviewRequestHandler(LocalRequestHandler):
         self.wfile.write(payload)
 
 
+def _lifecycle_fields(
+    payload: Mapping[str, Any],
+    *,
+    required: tuple[str, ...],
+    optional: tuple[str, ...] = (),
+    nullable: tuple[str, ...] = (),
+) -> dict[str, str | None]:
+    allowed = required + optional + nullable
+    if payload.keys() - set(allowed):
+        raise MemoryReviewError("unexpected field in request body", code="invalid_request")
+    for name in required:
+        if not isinstance(payload.get(name), str):
+            raise MemoryReviewError(f"{name} must be a string", code="invalid_request")
+    for name in optional:
+        if name in payload and not isinstance(payload[name], str):
+            raise MemoryReviewError(f"{name} must be a string", code="invalid_request")
+    for name in nullable:
+        if payload.get(name) is not None and not isinstance(payload[name], str):
+            raise MemoryReviewError(f"{name} must be a string or null", code="invalid_request")
+    return {name: payload[name] for name in allowed if name in payload}
+
+
 def _query_text(query: Mapping[str, Sequence[str]], name: str) -> str | None:
     values = query.get(name)
     if not values:
@@ -732,7 +791,7 @@ def _query_csv(query: Mapping[str, Sequence[str]], name: str, default: Sequence[
     return tuple(dict.fromkeys(part for part in value.split(",") if part))
 
 
-def _query_int(query: Mapping[str, Sequence[str]], name: str, default: int) -> int:
+def _query_int(query: Mapping[str, Sequence[str]], name: str, default: int | None) -> int | None:
     value = _query_text(query, name)
     if value is None:
         return default

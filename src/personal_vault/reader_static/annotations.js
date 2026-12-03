@@ -75,14 +75,6 @@ export function addMessageActions(actions, message, title) {
   actions.append(feedback,bookmark);
 }
 export function addBookmarksButton(parent) {
-  const sessions=node("button","Pi 会话");sessions.type="button";sessions.className="message-action";parent.append(sessions);
-  sessions.onclick=async()=>{
-    const {form,error}=dialog("Pi 会话");form.onsubmit=event=>event.preventDefault();
-    try {const {items}=await request("/api/pi/sessions");
-      for(const item of items.filter(x=>x.source_id)) {const p=node("p");const link=node("a",item.title);link.href="/?source="+encodeURIComponent(item.source_id);p.append(link);form.append(p);}
-      if(!form.children.length)form.append(node("p","还没有归档的 Pi 会话。"));
-    }catch(e){error.textContent=e.message;}
-  };
   const button=node("button","收藏与专题");button.type="button";button.className="message-action";parent.append(button);
   button.onclick=async()=>{
     const {form,error}=dialog("收藏与专题");const topic=field(form,"筛选专题","select");const list=node("div");form.append(list);

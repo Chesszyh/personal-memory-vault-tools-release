@@ -136,23 +136,22 @@ class ExtensionRecoveryTests(unittest.TestCase):
         return validate_export_run(
             run,
             replay_root=replay.root,
-            chrome_exited=True,
         )
 
+    def _install_replay(self, replay):
+        run_isolated_chrome(replay.root, bwrap_binary=self.bubblewrap)
+        confirm_missing_database_preflight(
+            replay.root,
+            runtime_extension_id=TARGET_EXTENSION_ID,
+            observed_database_names=(),
+        )
+        return install_recovery_indexeddb(replay.root)
+
     def _install_both_replays(self, name: str = "prepared-exports"):
-        prepared = self._prepare(name)
-        installed = []
-        for replay in prepared.replays:
-            confirm_missing_database_preflight(
-                replay.root,
-                runtime_extension_id=TARGET_EXTENSION_ID,
-                observed_database_names=(),
-                chrome_exited=True,
-            )
-            installed.append(
-                install_recovery_indexeddb(replay.root, chrome_exited=True)
-            )
-        return tuple(installed)
+        installed = tuple(self._install_replay(replay) for replay in self._prepare(name).replays)
+        for replay in installed:
+            run_isolated_chrome(replay.root, bwrap_binary=self.bubblewrap)
+        return installed
 
     @staticmethod
     def _provenance_for(replay):
@@ -662,6 +661,7 @@ class ExtensionRecoveryTests(unittest.TestCase):
 
     def test_active_profile_blocks_preflight_and_install(self) -> None:
         replay = self._prepare().replays[0]
+        run_isolated_chrome(replay.root, bwrap_binary=self.bubblewrap)
         marker = replay.user_data_directory / "SingletonLock"
         marker.write_text("active", encoding="utf-8")
         with self.assertRaisesRegex(ExtensionRecoveryError, "appears active"):
@@ -669,36 +669,33 @@ class ExtensionRecoveryTests(unittest.TestCase):
                 replay.root,
                 runtime_extension_id=TARGET_EXTENSION_ID,
                 observed_database_names=(),
-                chrome_exited=True,
             )
         marker.unlink()
         ready = confirm_missing_database_preflight(
             replay.root,
             runtime_extension_id=TARGET_EXTENSION_ID,
             observed_database_names=(),
-            chrome_exited=True,
         )
         self.assertEqual(ready.phase, "ready_to_install")
         marker.write_text("active", encoding="utf-8")
         with self.assertRaisesRegex(ExtensionRecoveryError, "appears active"):
-            install_recovery_indexeddb(replay.root, chrome_exited=True)
+            install_recovery_indexeddb(replay.root)
 
     def test_preflight_rejects_existing_database_then_origin_is_renamed(self) -> None:
         replay = self._prepare().replays[0]
+        run_isolated_chrome(replay.root, bwrap_binary=self.bubblewrap)
         with self.assertRaisesRegex(ExtensionRecoveryError, "existed before"):
             confirm_missing_database_preflight(
                 replay.root,
                 runtime_extension_id=TARGET_EXTENSION_ID,
                 observed_database_names=(DATABASE_NAME,),
-                chrome_exited=True,
             )
         confirm_missing_database_preflight(
             replay.root,
             runtime_extension_id=TARGET_EXTENSION_ID,
             observed_database_names=(),
-            chrome_exited=True,
         )
-        installed = install_recovery_indexeddb(replay.root, chrome_exited=True)
+        installed = install_recovery_indexeddb(replay.root)
         self.assertEqual(installed.phase, "indexeddb_installed")
         target = replay.user_data_directory / "Default" / "IndexedDB"
         self.assertTrue(
@@ -725,7 +722,6 @@ class ExtensionRecoveryTests(unittest.TestCase):
                 replay.root,
                 runtime_extension_id=TARGET_EXTENSION_ID,
                 observed_database_names=(),
-                chrome_exited=True,
             )
 
     def test_constructs_only_profile_scoped_network_isolated_chrome_argv(self) -> None:
@@ -755,13 +751,7 @@ class ExtensionRecoveryTests(unittest.TestCase):
         self.assertIn("--password-store=basic", argv)
         self.assertNotIn(str(replay.output_directory), argv)
 
-        confirm_missing_database_preflight(
-            replay.root,
-            runtime_extension_id=TARGET_EXTENSION_ID,
-            observed_database_names=(),
-            chrome_exited=True,
-        )
-        installed = install_recovery_indexeddb(replay.root, chrome_exited=True)
+        installed = self._install_replay(replay)
         export_argv = build_isolated_chrome_argv(
             installed.root, bwrap_binary=self.bubblewrap
         )
@@ -814,7 +804,6 @@ class ExtensionRecoveryTests(unittest.TestCase):
             replay.root,
             runtime_extension_id=TARGET_EXTENSION_ID,
             observed_database_names=(),
-            chrome_exited=True,
         )
         with self.assertRaisesRegex(ExtensionRecoveryError, "preflight or installed"):
             run_isolated_chrome(ready.root, bwrap_binary=self.bubblewrap)
@@ -849,7 +838,6 @@ class ExtensionRecoveryTests(unittest.TestCase):
         validated = validate_export_run(
             first_run,
             replay_root=first_replay.root,
-            chrome_exited=True,
         )
         copied_run = second_replay.output_directory / first_run.name
         shutil.copytree(first_run, copied_run)
@@ -857,7 +845,6 @@ class ExtensionRecoveryTests(unittest.TestCase):
             validate_export_run(
                 copied_run,
                 replay_root=second_replay.root,
-                chrome_exited=True,
             )
         self.assertEqual(validated.replay_id, "replay-1")
         forged_copy = replace(validated, root=copied_run)
@@ -867,14 +854,67 @@ class ExtensionRecoveryTests(unittest.TestCase):
             any("replay identity" in item for item in comparison.differences)
         )
 
-    def test_host_validation_requires_chrome_exit(self) -> None:
-        run = self._write_export("run-browser-open")
-        replay = self._default_validation_replays()[0]
-        with self.assertRaisesRegex(ExtensionRecoveryError, "exit completely"):
-            validate_export_run(
-                run,
-                replay_root=replay.root,
-                chrome_exited=False,
+    def test_requires_a_completed_launch_for_each_replay_phase(self) -> None:
+        first, second = self._prepare().replays
+        with self.assertRaisesRegex(ExtensionRecoveryError, "successful Chrome launch"):
+            confirm_missing_database_preflight(
+                first.root, runtime_extension_id=TARGET_EXTENSION_ID, observed_database_names=()
+            )
+        first = self._install_replay(first)
+        with self.assertRaisesRegex(ExtensionRecoveryError, "successful Chrome launch"):
+            validate_export_run(first.output_directory / "unvalidated", replay_root=first.root)
+        with self.assertRaisesRegex(ExtensionRecoveryError, "successful Chrome launch"):
+            confirm_missing_database_preflight(
+                second.root, runtime_extension_id=TARGET_EXTENSION_ID, observed_database_names=()
+            )
+
+        run_isolated_chrome(first.root, bwrap_binary=self.bubblewrap)
+        run = self._write_export("run-after-exit", replay=first)
+        self.assertEqual(validate_export_run(run, replay_root=first.root).replay_id, first.replay_id)
+
+    def test_install_requires_the_recorded_preflight_launch(self) -> None:
+        replay = self._prepare().replays[0]
+        run_isolated_chrome(replay.root, bwrap_binary=self.bubblewrap)
+        confirm_missing_database_preflight(
+            replay.root, runtime_extension_id=TARGET_EXTENSION_ID, observed_database_names=()
+        )
+        (replay.root / "preflight-launch.json").unlink()
+        with self.assertRaisesRegex(ExtensionRecoveryError, "successful Chrome launch"):
+            install_recovery_indexeddb(replay.root)
+        self.assertEqual(load_replay_workspace(replay.root).phase, "ready_to_install")
+
+    def test_failed_retry_does_not_leave_a_completed_launch(self) -> None:
+        replay = self._prepare().replays[0]
+        run_isolated_chrome(replay.root, bwrap_binary=self.bubblewrap)
+        self.bubblewrap.write_text(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'bubblewrap 0.11.0'; else exit 3; fi\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ExtensionRecoveryError, "exited with status 3"):
+            run_isolated_chrome(replay.root, bwrap_binary=self.bubblewrap)
+        with self.assertRaisesRegex(ExtensionRecoveryError, "successful Chrome launch"):
+            confirm_missing_database_preflight(
+                replay.root, runtime_extension_id=TARGET_EXTENSION_ID, observed_database_names=()
+            )
+
+    def test_preflight_cannot_complete_while_chrome_exit_is_unconfirmed(self) -> None:
+        replay = self._prepare().replays[0]
+
+        def profile_still_active(*_args, **_kwargs):
+            with self.assertRaisesRegex(ExtensionRecoveryError, "another recovery operation"):
+                confirm_missing_database_preflight(
+                    replay.root, runtime_extension_id=TARGET_EXTENSION_ID, observed_database_names=()
+                )
+            raise ExtensionRecoveryError("profile did not become inactive")
+
+        with mock.patch(
+            "personal_vault.extension_recovery._wait_for_profile_inactive",
+            side_effect=profile_still_active,
+        ), self.assertRaisesRegex(ExtensionRecoveryError, "did not become inactive"):
+            run_isolated_chrome(replay.root, bwrap_binary=self.bubblewrap)
+        with self.assertRaisesRegex(ExtensionRecoveryError, "successful Chrome launch"):
+            confirm_missing_database_preflight(
+                replay.root, runtime_extension_id=TARGET_EXTENSION_ID, observed_database_names=()
             )
 
     def test_host_validation_rejects_unknown_manifest_fields(self) -> None:

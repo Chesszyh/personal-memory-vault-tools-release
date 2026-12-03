@@ -5,6 +5,7 @@ import argparse
 import hashlib
 from datetime import date
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -14,6 +15,7 @@ import zipfile
 from contextlib import closing
 
 from .memory_store import scan_memory_candidates
+from .synthesis_model import synthesize_after_import
 from .workflow import update_chatgpt_official
 
 
@@ -82,20 +84,22 @@ def conversation_versions(vault, scope):
             FROM conversation_observations co JOIN conversation_identities ci ON ci.id=co.conversation_identity_id
             JOIN conversation_versions cv ON cv.id=co.conversation_version_id
             JOIN snapshots s ON s.id=co.snapshot_id JOIN sources so ON so.id=s.source_id
-            WHERE so.identity_scope=?) SELECT identity_key,title,conversation_version_id FROM ranked WHERE rank=1""", (scope,)).fetchall()
+            WHERE so.kind='chatgpt_official_export' AND so.identity_scope=?) SELECT identity_key,title,conversation_version_id FROM ranked WHERE rank=1""", (scope,)).fetchall()
     return {row[0]: {"title": row[1], "version": row[2]} for row in rows}
 
 
 def main(argv=None) -> int:
     home = Path.home()
     archive_root = home / "Documents/AI对话归档/ChatGPT-chat-history-export"
-    parser = argparse.ArgumentParser(description="增量导入 ChatGPT 全量导出并更新记忆候选；全程本地运行，不调用模型。")
+    parser = argparse.ArgumentParser(description="增量导入 ChatGPT 全量导出，支持验收后自动综合记忆。")
     parser.add_argument("export", nargs="?", type=Path, help="导出目录或 ZIP；省略时选择导出根目录下最新日期目录。")
     parser.add_argument("--export-root", type=Path, default=archive_root, help="自动选择导出时扫描的根目录。")
     parser.add_argument("--vault-root", type=Path, default=archive_root.parent / "personal-memory-vault")
     parser.add_argument("--date", help="导出日期 YYYY-MM-DD；默认从目录名读取。")
     parser.add_argument("--identity-scope", default="new-chatgpt-account", help="账号身份范围；本机默认新账号。")
     parser.add_argument("--source-id", help="快照名称；默认 chatgpt-new-account-日期。同日期的另一份导出可显式指定新名称。")
+    parser.add_argument("--synthesize", action="store_true", help="归档通过验收后自动综合记忆。")
+    parser.add_argument("--synthesis-limit", type=int, default=8, help="本次最多调用模型的次数。")
     args = parser.parse_args(argv)
     try:
         evidence = (args.export or latest_export(args.export_root.expanduser())).expanduser().resolve(strict=True)
@@ -120,7 +124,7 @@ def main(argv=None) -> int:
             return 1
         with closing(sqlite3.connect(f"{result.import_result.database_path.as_uri()}?mode=ro", uri=True)) as db:
             row = db.execute("""SELECT s.id FROM snapshots s JOIN sources so ON so.id=s.source_id
-              WHERE s.snapshot_key=? AND so.identity_scope=?""", (source_id, args.identity_scope)).fetchone()
+              WHERE so.kind='chatgpt_official_export' AND s.snapshot_key=? AND so.identity_scope=?""", (source_id, args.identity_scope)).fetchone()
             observed = {r[0] for r in db.execute("""SELECT ci.identity_key FROM conversation_observations co
                 JOIN conversation_identities ci ON ci.id=co.conversation_identity_id WHERE co.snapshot_id=?""", (row[0],))}
         print("归档验收通过，正在更新记忆候选…", flush=True)
@@ -138,9 +142,15 @@ def main(argv=None) -> int:
             "conversations": result.import_result.conversations, "messages": result.import_result.messages,
             "warnings": result.import_result.warnings, "new_candidates": scan.inserted_candidates,
             "existing_candidates": scan.existing_candidates, "report": str(result.report_path)}
+        if args.synthesize or os.environ.get("PERSONAL_VAULT_MEMORY_ON_IMPORT") == "1":
+            print("阶段：自动综合记忆", flush=True)
+        synthesis = synthesize_after_import(vault, requested=args.synthesize, limit=args.synthesis_limit,
+                                            account=args.identity_scope)
+        if synthesis is not None:
+            summary["memory_synthesis"] = synthesis
         print(json.dumps(summary, ensure_ascii=False, indent=2))
-        print("完成。刷新阅读工作台即可查看；Pi 下次检索会直接读取新档案。无需逐条审核。")
-        return 0
+        print("归档已完成，刷新阅读工作台即可查看。")
+        return 2 if synthesis is not None and synthesis["status"] == "failed" else 0
     except Exception as error:
         parser.exit(1, f"更新失败：{error}\n修正上述原因后，使用相同命令重试；已完成的快照会复用。\n")
 

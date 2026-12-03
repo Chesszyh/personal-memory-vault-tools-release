@@ -18,9 +18,7 @@ function setTheme(theme) {
   themeButton.setAttribute('aria-label', theme === 'dark' ? '切换到浅色主题' : '切换到深色主题');
   try { localStorage.setItem('archive-reader-theme', theme); } catch {}
 }
-let savedTheme;
-try { savedTheme = localStorage.getItem('archive-reader-theme'); } catch {}
-setTheme(['light', 'dark'].includes(savedTheme) ? savedTheme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+setTheme(document.documentElement.dataset.theme);
 themeButton.addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
 
 function showEmpty(title, description) {

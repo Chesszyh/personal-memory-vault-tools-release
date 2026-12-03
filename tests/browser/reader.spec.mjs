@@ -1,5 +1,113 @@
 import {test, expect} from './fixtures.mjs';
 
+for (const endpoint of ['snapshots', 'library']) {
+  test(`keeps insights open when the initial ${endpoint} request is delayed`, async ({page, serverURL}) => {
+    let releaseRequest;
+    let requestStarted;
+    const waiting = new Promise(resolve => { requestStarted = resolve; });
+    const delayed = new Promise(resolve => { releaseRequest = resolve; });
+    await page.route(`**/api/${endpoint}?*`, async route => {
+      requestStarted();
+      await delayed;
+      await route.continue();
+    }, {times: 1});
+    await page.goto(serverURL);
+    try {
+      await waiting;
+      await page.locator('#show-analytics').click();
+    } finally {
+      releaseRequest();
+    }
+    await expect(page.locator('.conversation-item').first()).toBeAttached();
+    await expect(page.locator('#analytics-content').getByRole('heading', {name:'快照差异'})).toBeVisible();
+    await page.locator('#show-reader').click();
+    await expect(page.locator('#message-list [data-message-identity-key]').first()).toBeVisible();
+  });
+}
+
+test('shows insights without implementation notes and keeps assistant archives neutral', async ({page, serverURL}) => {
+  await page.goto(serverURL);
+  await page.locator('#show-analytics').click();
+  const content = page.locator('#analytics-content');
+  await expect(content).toBeVisible();
+  await expect(content.getByRole('heading', {name:'快照差异'})).toBeVisible();
+  await expect(content).not.toContainText('deterministic_sql');
+  await expect(content).not.toContainText('account_complete');
+  await expect(content).not.toContainText('分开计算');
+  await expect(page.locator('.analytics-header')).not.toContainText('模型推断');
+  await page.getByRole('tab', {name:'群聊与Dot', exact:true}).click();
+  await expect(page.locator('.conversation-item')).toHaveCount(1);
+  await expect(page.locator('.conversation-item')).not.toContainText('ChatGPT 群聊');
+  await page.locator('.conversation-item').click();
+  await expect(page.locator('#conversation-badges')).not.toContainText('群聊线性记录');
+});
+
+test('opens saved messages from a topic without showing the Pi browsing entry', async ({page, serverURL}) => {
+  await page.goto(serverURL);
+  await expect(page.getByRole('button', {name:'收藏与专题', exact:true})).toBeVisible();
+  await expect(page.getByRole('button', {name:'Pi 会话', exact:true})).toHaveCount(0);
+  await page.locator('#message-list').getByRole('button', {name:'收藏', exact:true}).first().click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('专题').fill('验收专题');
+  await dialog.getByLabel('备注').fill('验收备注');
+  await dialog.getByRole('button', {name:'保存收藏'}).click();
+  await expect(dialog).toHaveCount(0);
+  await page.reload();
+  await page.getByRole('button', {name:'收藏与专题', exact:true}).click();
+  await dialog.getByLabel('筛选专题').selectOption('验收专题');
+  await expect(dialog.getByText('验收备注')).toBeVisible();
+  await dialog.getByRole('link').click();
+  await expect(page.locator('.is-citation-target')).toHaveCount(1);
+  await page.getByRole('button', {name:'收藏与专题', exact:true}).click();
+  await dialog.getByRole('button', {name:'移除', exact:true}).click();
+  await expect(dialog.getByText('还没有收藏。')).toBeVisible();
+});
+
+test('shows a search excerpt and opens its message in an alternative branch', async ({page, serverURL}) => {
+  await page.goto(serverURL + '/?snapshot=fixture-older');
+  const search = page.locator('#search-input');
+  await search.fill('替代回答');
+  await search.press('Enter');
+  const hit = page.locator('.conversation-item').filter({hasText:'替代回答'});
+  await expect(hit).toHaveCount(1);
+  await hit.click();
+  const message = page.locator('.alternative-card.is-citation-target');
+  await expect(message).toBeVisible();
+  await expect(message).toContainText('仅用于分支测试');
+});
+
+test('expands message evidence on the main and alternative branches as inert text', async ({page, serverURL}) => {
+  await page.route('**/api/conversations/**', async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    const assistant = data.conversation.current_branch.find(node => node.message?.role === 'assistant');
+    assistant.message.evidence = [
+      {kind:'reasoning', title:'推理记录', pointer:'/fixture/0', text:'推理样本'},
+      {kind:'tool', title:'工具调用 · fixture', pointer:'/fixture/1',
+        data:{'结果': '<img src="/no-image" onerror="bad()">'}},
+    ];
+    data.conversation.alternative_nodes[0].message.evidence = [
+      {kind:'file', title:'notes.txt', pointer:'/fixture/2', text:'附件提取文本样本'},
+    ];
+    await route.fulfill({response,json:data});
+  });
+  await page.goto(serverURL + '/?snapshot=fixture-older');
+  const evidence = page.locator('.message .evidence-group[data-kind="reasoning"]');
+  await expect(evidence.locator('summary')).toBeVisible();
+  await expect(page.getByText('推理样本')).toHaveCount(0);
+  await evidence.locator('summary').click();
+  await expect(evidence.locator('pre')).toHaveText('推理样本');
+  const tool = page.locator('.message .evidence-group[data-kind="tool"]');
+  await tool.locator('summary').click();
+  await expect(tool.locator('pre')).toHaveText('<img src="/no-image" onerror="bad()">');
+  await expect(tool.locator('img')).toHaveCount(0);
+  await page.locator('details.alternatives > summary').first().click();
+  const attachment = page.locator('.alternative-card .evidence-group[data-kind="file"]');
+  await attachment.locator('summary').click();
+  await expect(attachment.locator('pre')).toHaveText('附件提取文本样本');
+  await expect(page.locator('#drawer-toggle')).toHaveAttribute('aria-expanded', 'false');
+});
+
 async function render(page, serverURL, text, context = {}) {
   await page.goto(serverURL);
   await page.locator(".conversation-item").first().click();
@@ -157,7 +265,7 @@ test('switches archived tabs and preserves read-only input values',async ({page,
 
 test('filters conversations by native project, month and date and saves a local project name',async ({page,serverURL})=>{
   await page.goto(serverURL);
-  await expect(page.locator('#conversation-list .conversation-item')).toHaveCount(3);
+  await expect(page.locator('#conversation-list .conversation-item')).toHaveCount(2);
   await page.locator('#filter-project').selectOption('fixture:g-p-synthetic');
   await expect(page.locator('#conversation-list .conversation-item')).toHaveCount(1);
   await page.locator('#filter-month').selectOption('2026-10');
@@ -168,13 +276,11 @@ test('filters conversations by native project, month and date and saves a local 
   await page.locator('#project-label').click();
   await expect(page.locator('#filter-project option[value="fixture:g-p-synthetic"]')).toContainText('Synthetic Project Alias');
   await page.locator('#clear-filters').click();
-  await expect(page.locator('#conversation-list .conversation-item')).toHaveCount(3);
+  await expect(page.locator('#conversation-list .conversation-item')).toHaveCount(2);
   await expect(page.locator('#filter-from')).toHaveValue('');
   await page.locator('#archive-scope').selectOption('account:fixture');
-  await expect(page.locator('#conversation-list .conversation-item')).toHaveCount(3);
-  await expect(page.locator('#snapshot-summary-title')).toContainText('合并浏览');
-  await page.locator('#archive-scope').selectOption('2');
   await expect(page.locator('#conversation-list .conversation-item')).toHaveCount(2);
+  await expect(page.locator('#snapshot-summary-title')).toHaveText('fixture@example.invalid');
 });
 
 test('hides broken internal citation tokens but retains readable citation components and links',async ({page,serverURL})=>{

@@ -9,6 +9,7 @@ import threading
 
 from personal_vault.reader import create_reader_server
 from tests.test_reader import ReaderFixture
+from tests.collection_fixture import add_collections
 from tests.test_activities import native_fixture
 from personal_vault.activities import export_cuh, import_cuh
 
@@ -20,6 +21,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='pmv-browser-vault-') as temporary:
         root = Path(temporary).resolve() / 'vault'
         fixture = ReaderFixture(root)
+        add_collections(fixture)
         with sqlite3.connect(fixture.database_path) as db:
             db.execute("UPDATE conversation_versions SET update_time=?,raw_json=json_set(raw_json,'$.conversation_template_id','g-p-synthetic') WHERE conversation_identity_id=1",(datetime.fromisoformat('2026-10-23T12:00:00+00:00').timestamp(),))
             db.execute('UPDATE search_documents SET content=? WHERE message_version_id=4',

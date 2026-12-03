@@ -1,6 +1,6 @@
 # Personal Memory Vault
 
-这是一个厂商无关的个人对话证据与记忆工具集。支持 ChatGPT 官方导出增量导入、CUH 活动日报导入与追溯、归档阅读器、HTML/PDF、记忆审核与迁移，以及不依赖逐条审核的 Pi 历史检索、语义重排、来源纠错和新会话归档。IndexedDB 恢复暂缓，其他厂商和微信/QQ 目前只有统一适配器契约。
+这是一个厂商无关的个人对话证据与记忆工具集。支持 ChatGPT、Claude 和 DeepSeek 导出归档、跨来源阅读与搜索、自动综合记忆、CUH 活动日报、HTML/PDF、来源纠错与迁移。
 
 项目采用 [MIT 许可证](LICENSE)。功能范围见 [开发范围](TODO.md)，检索与 Pi 回答对照见 [评测说明](docs/recall-evaluation.md)。
 
@@ -11,14 +11,15 @@
 | Evidence Manifest（来源文件清单）创建与校验 | 已实现并有合成测试 | 清单证明指定目录在扫描时的文件集合、类型、大小和哈希；它不是签名或可信时间戳 |
 | ChatGPT 官方导出 doctor/import | 已实现并有合成测试 | 支持 JSON 会话图、跨快照版本、Source Absence、group chat、附件 CAS 与 SQLite FTS5（全文检索）；代码存在不等于某份私人语料已经通过完整验收 |
 | IndexedDB recovery/export | 暂缓 | 主机端编排和五文件只读扩展已有合成测试；真实备份因旧扩展 origin 与恢复扩展 ID 不一致而暂不进入主线 |
-| 本地 Reading Archive | 已实现本地服务 | 支持普通会话的当前/替代分支与全文搜索，也可切换阅读和搜索 ChatGPT group chat；含附件、来源诊断和确定性统计；默认只监听 `127.0.0.1`，可显式开启局域网访问 |
+| 本地 Reading Archive | 已实现本地服务 | 支持普通会话的当前/替代分支与全文搜索，也可切换阅读和搜索 ChatGPT group chat；含网站与页面文档、文件库、分享记录、账号设置、附件及来源诊断；默认只监听 `127.0.0.1`，可显式开启局域网访问 |
 | 静态 HTML、PDF | 已实现初版 | 可导出单个普通会话或整份快照的普通会话 HTML；HTML 复制已解析附件并保留替代分支；单会话 PDF 需要可选 Playwright 依赖和兼容 Chromium；尚无 group chat/年度/专题阅读合集 |
 | 确定性分析 | 已实现初版 | 输出 JSON/Markdown；不使用 LLM、不回写画像，不把源缺席解释为删除 |
+| 自动记忆 | 已实现第一版 | 增量综合历史消息、合并跨会话证据、按日期检索；直接使用，出现错误时可纠正、停用或恢复 |
 | 个人画像与记忆审核 | 已实现交互式审核工作台 | 聊天和活动候选保留来源类型；支持编辑、审核、有效期、作用域、替代、冲突与撤销；画像只纳入查询日期适用的确认条目 |
 | Pi 历史检索 | 按需检索与上下文读取 | 无需先审核；按会话取最后一次观察到的当前分支，返回角色、时间与来源；支持终端和 RPC |
 | ChatGPT 迁移包 | 已实现初版 | 包含查询日期与作用域适用的确认记忆、来源引用、档案覆盖索引和回忆测试；待复审资料单列 |
 | CUH 活动日报 | 已实现并有合成测试 | 只读导出与导入、版本化证据、全文检索和候选审核；区分模型总结、观察和外部未验证引用 |
-| 其他来源适配 | 契约已实现 | 可验证 source-neutral JSONL；Gemini、DeepSeek、Claude、微信和 QQ 的实际解析器尚未实现 |
+| 多来源对话 | Claude 和 DeepSeek 已验证真实导出 | 支持独立解码、导入和混合浏览，范围见 [多来源对话导入](docs/provider-exports.md) |
 
 重要：`archive_extension/` 是源码与测试夹具，包含会创建、删除合成数据库的 smoke harness，**绝不能直接加载到真实恢复 profile**。`extension_recovery.py` 和 `extension-recovery` CLI 只允许构建经过绑定的五文件 bundle。真实备份目前因 Chromium 扩展 origin 不一致而暂缓，保留证据但不继续进入主线。
 
@@ -41,8 +42,8 @@ Python 包包含 CLI（命令行接口）、数据库 schema、阅读器和审�
 需要 Python 3.11 或更新版本，以及支持 FTS5 trigram（SQLite 全文检索）的 SQLite。先克隆仓库并创建虚拟环境：
 
 ```bash
-git clone https://github.com/Chesszyh/personal-memory-vault-tools-release.git
-cd personal-memory-vault-tools-release
+git clone https://github.com/Chesszyh/personal-memory-vault-tools-release.git personal-memory-vault-tools
+cd personal-memory-vault-tools
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
@@ -82,7 +83,11 @@ personal-vault extension-recovery prepare \
 launch -> confirm-preflight -> install -> launch -> validate
 ```
 
-`launch` 只断开该临时 Chrome 的网络并等待窗口完全退出，不影响整机联网。第一次窗口只做“目标数据库不存在”预检；第二次窗口需要填写稳定 Snapshot ID，选择该 replay 的专属输出目录并导出。两个 replay 均验证后执行：
+`launch` 只断开该临时 Chrome 的网络并等待窗口完全退出，不影响整机联网。第一次窗口只做“目标数据库不存在”预检。第二次窗口需要填写稳定 Snapshot ID，选择该 replay 的专属输出目录并导出。主机在 Chrome 成功退出且 profile 不再活动后记录此次启动。预检确认和安装会检查第一阶段的记录，验证和重放比较会检查导出阶段的记录。
+
+旧版工作区若仍在等待预检，可以从第一次 `launch` 继续。已确认预检但缺少启动记录的旧版工作区，需用原 Recovery Working Copy 重新 `prepare` 到新目录。
+
+两个 replay 均验证后执行：
 
 ```bash
 personal-vault extension-recovery compare REPLAY_1 REPLAY_2
@@ -145,6 +150,8 @@ personal-vault update chatgpt-official \
 
 重复导入相同快照会走 no-op 检查，但 CLI 返回 `no_op` 不能替代独立验收。完整验收还应覆盖 SQLite integrity/foreign keys、投影一致性、真实 FTS5 索引、NDJSON 哈希、CAS 文件集合及导入前后逻辑指纹。命令的普通 JSON 输出是计数和路径等元数据；验收脚本也不应打印消息正文或 `user.json` 内容。
 
+DeepSeek、Claude 导入和独立解码见 [多来源对话导入](docs/provider-exports.md)。
+
 ## 本地归档阅读器
 
 读取 vault 中已经存在的 canonical archive：
@@ -153,11 +160,11 @@ personal-vault update chatgpt-official \
 personal-vault read serve /path/to/personal-memory-vault
 ```
 
-默认地址是 `http://127.0.0.1:8765/`。使用 `--port 0` 可让系统分配空闲端口。ChatGPT 归档数据库以 SQLite `mode=ro` 和 `query_only` 打开，附件在返回前按 CAS SHA-256 校验；纠错、收藏与阅读位置的 POST 请求写入独立标注库。停止服务使用 `Ctrl-C`。临时工作台脚本与常驻单元使用不同端口，分别见 [工作台](docs/local-workbench.md)和[常驻部署](docs/self-hosting.md)。
+默认地址是 `http://127.0.0.1:8765/`。使用 `--port 0` 可让系统分配空闲端口。归档数据库以 SQLite `mode=ro` 和 `query_only` 打开，附件在返回前按 CAS SHA-256 校验；纠错、收藏与阅读位置的 POST 请求写入独立标注库。停止服务使用 `Ctrl-C`。临时工作台脚本与常驻单元使用不同端口，分别见 [工作台](docs/local-workbench.md)和[常驻部署](docs/self-hosting.md)。
 
-账号合并、月份、日期范围及 ChatGPT Projects 筛选见 [会话浏览](docs/reader-browsing.md)，富组件和附件展示见 [阅读器渲染](docs/reader-rendering.md)。
+账号合并、月份、日期范围及 ChatGPT Projects 筛选见 [会话浏览](docs/reader-browsing.md)，富组件和附件展示见 [阅读器渲染](docs/reader-rendering.md)。网站源码、页面历史、文件库、分享及账号详情见 [其他档案](docs/reader-collections.md)。
 
-侧栏的“阅读 / 群聊 / 洞察”用于切换普通会话、ChatGPT `group_chats.json` 的规范化线性消息记录和确定性统计。群聊附件继续显示 `resolved / unresolved / ambiguous / external`，不会把缺失二进制伪装成已恢复。
+侧栏的“阅读 / 群聊与Dot / 洞察”用于切换普通会话、ChatGPT `group_chats.json` 的规范化线性消息记录和确定性统计。群聊附件继续显示 `resolved / unresolved / ambiguous / external`，不会把缺失二进制伪装成已恢复。
 
 ## 静态 HTML 与 PDF
 
@@ -202,6 +209,8 @@ PERSONAL_VAULT_ROOT="$HOME/personal-memory-vault-data" bash integrations/pi/laun
 使用与效果测试、桌宠 RPC 接法见 [Pi 使用指南](docs/pi-recall.md)。检索直接使用对话证据，审核队列不阻塞使用；画像与迁移包遵循[日期与作用域规则](docs/memory-lifecycle.md)。
 
 ## 分析、记忆审核和迁移包
+
+配置模型 API 后，`personal-vault memory synthesize` 从归档自动生成有原文出处的记忆。用 `memory recall` 或本地 HTTP 接口读取，导入时可启用增量综合。记错时可以从工作台的「自动记忆」纠正。命令和用法见 [自动记忆](docs/automatic-memory.md)。
 
 确定性快照分析不会使用 LLM：
 

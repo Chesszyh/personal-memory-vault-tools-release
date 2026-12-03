@@ -11,6 +11,24 @@ def validate_bind_host(host):
 
 
 class LocalRequestHandler(BaseHTTPRequestHandler):
+    def _read_post_body(self, maximum: int) -> bytes:
+        close_connection = self.close_connection
+        self.close_connection = True
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or self.headers.get_all("Transfer-Encoding"):
+            raise ValueError("request must provide one Content-Length")
+        try:
+            length = int(lengths[0])
+        except ValueError as error:
+            raise ValueError("request content length is invalid") from error
+        if not 0 < length <= maximum:
+            raise ValueError(f"request body must contain 1-{maximum} bytes")
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise ValueError("request body is incomplete")
+        self.close_connection = close_connection
+        return body
+
     def parse_request(self) -> bool:
         if not super().parse_request():
             return False

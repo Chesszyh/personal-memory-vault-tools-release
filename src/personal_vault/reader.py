@@ -23,12 +23,24 @@ from .local_http import LocalRequestHandler, validate_bind_host
 from .database import SCHEMA_VERSION
 from .annotations import AnnotationStore
 from .pi_archive import PiArchive
-from .reader_content import message_presentation
+from .decoders import claude, deepseek
+from .decoders.chatgpt import message_model, message_presentation
+from .reader_collections import ArchiveCollections
 
 
 STATIC_ROOT = Path(__file__).with_name("reader_static")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _STATIC_FILES = {
+    "/archive/works": ("collections.html", "text/html; charset=utf-8"),
+    "/archive/files": ("collections.html", "text/html; charset=utf-8"),
+    "/archive/shares": ("collections.html", "text/html; charset=utf-8"),
+    "/archive/account": ("collections.html", "text/html; charset=utf-8"),
+    "/static/collections.js": ("collections.js", "text/javascript; charset=utf-8"),
+    "/static/collections.css": ("collections.css", "text/css; charset=utf-8"),
+    "/static/labels.js": ("labels.js", "text/javascript; charset=utf-8"),
+    "/static/theme.js": ("theme.js", "text/javascript; charset=utf-8"),
+    "/static/page_document.js": ("page_document.js", "text/javascript; charset=utf-8"),
+    "/static/vendor/page_yjs.js": ("vendor/page_yjs.js", "text/javascript; charset=utf-8"),
     "/activities": ("activities.html", "text/html; charset=utf-8"),
     "/static/activities.css": ("activities.css", "text/css; charset=utf-8"),
     "/static/activities.js": ("activities.js", "text/javascript; charset=utf-8"),
@@ -163,6 +175,23 @@ class ReaderRepository:
         finally:
             database.close()
 
+    def _account_sources(self, database: sqlite3.Connection) -> dict[str, str]:
+        path = self.vault_root / "reader-accounts.json"
+        try:
+            groups = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as error:
+            raise ReaderError("无法读取账号来源配置。") from error
+        providers = dict(database.execute("SELECT source_key, provider FROM sources"))
+        if not isinstance(groups, dict) or any(
+            not isinstance(primary, str) or primary in groups or secondary not in providers
+            or providers.get(primary) != providers[secondary]
+            for secondary, primary in groups.items()
+        ):
+            raise ReaderError("账号来源配置必须关联同一厂商的现有来源。")
+        return groups
+
     def list_snapshots(self, *, limit: int = 100, offset: int = 0) -> dict[str, Any]:
         limit, offset = _pagination(limit, offset, maximum=200)
         with self._connection() as database:
@@ -171,6 +200,12 @@ class ReaderRepository:
                 """SELECT s.id, s.snapshot_key, s.captured_at, s.captured_at_us,
                           s.imported_at, s.evidence_tree_sha256,
                           so.provider, so.kind, so.source_key, so.identity_scope,
+                      (SELECT coalesce(json_extract(sr.raw_json, '$.email'),
+                        json_extract(sr.raw_json, '$[0].email'),
+                        CASE WHEN so.provider='claude'
+                             THEN json_extract(sr.raw_json, '$[0].email_address') END) FROM source_records sr
+                        WHERE sr.snapshot_id=s.id AND sr.source_file_path IN ('user.json', 'users.json')
+                        AND sr.record_scope='file_root' LIMIT 1) AS account_email,
                           ir.conversations_count, ir.nodes_count, ir.messages_count,
                           ir.group_threads_count, ir.group_messages_count,
                           ir.warnings_count,
@@ -186,11 +221,13 @@ class ReaderRepository:
                 (limit, offset),
             ).fetchall()
             items = [_snapshot_payload(row) for row in rows]
+            account_sources = self._account_sources(database)
             default_row = database.execute(
                 "SELECT id FROM snapshots ORDER BY captured_at_us DESC, id DESC LIMIT 1"
             ).fetchone()
         return {
             "items": items,
+            "account_sources": account_sources,
             "default_snapshot_id": int(default_row[0]) if default_row else None,
             "pagination": _pagination_payload(limit, offset, total),
         }
@@ -216,7 +253,7 @@ class ReaderRepository:
         return dict(row)
 
     def library(self, *, query="", limit=50, offset=0, identity_scope=None, snapshot_id=None,
-                month=None, date_from=None, date_to=None, project=None, time_zone="UTC"):
+                provider=None, source_key=None, latest_only=False, month=None, date_from=None, date_to=None, project=None, time_zone="UTC", shared_only=False):
         """Merge identities across observations before applying calendar and project filters."""
         from .reader_library import query_library
         limit, offset = _pagination(limit, offset, maximum=200)
@@ -226,9 +263,15 @@ class ReaderRepository:
         labels = AnnotationStore(self.vault_root).project_labels()
         try:
             with self._connection() as database:
+                source_keys = ()
+                if source_key:
+                    groups = self._account_sources(database)
+                    primary = groups.get(source_key, source_key)
+                    source_keys = (primary, *(key for key, target in groups.items() if target == primary))
                 return query_library(database, labels, query=query, limit=limit, offset=offset,
-                    identity_scope=identity_scope, snapshot_id=snapshot_id, month=month,
-                    date_from=date_from, date_to=date_to, project=project, time_zone=time_zone)
+                    identity_scope=identity_scope, snapshot_id=snapshot_id, provider=provider,
+                    source_keys=source_keys, latest_only=latest_only, month=month,
+                    date_from=date_from, date_to=date_to, project=project, time_zone=time_zone, shared_only=shared_only)
         except ValueError as error:
             raise ReaderError(str(error), code="invalid_filter") from error
 
@@ -240,7 +283,8 @@ class ReaderRepository:
             found = database.execute(f"""SELECT 1 FROM conversation_versions cv
               JOIN conversation_identities ci ON ci.id=cv.conversation_identity_id
               JOIN sources o ON o.id=ci.source_id
-              WHERE o.identity_scope||':'||({PROJECT_ID_SQL})=? LIMIT 1""", (project_id,)).fetchone()
+              WHERE o.kind='chatgpt_official_export'
+                AND o.identity_scope||':'||({PROJECT_ID_SQL})=? LIMIT 1""", (project_id,)).fetchone()
         if found is None:
             raise ReaderError("项目未在归档中找到。", code="project_not_found")
         return AnnotationStore(self.vault_root).label_project(project_id, label)
@@ -534,7 +578,7 @@ class ReaderRepository:
             rows = database.execute(
                 f"""WITH base AS (
                       SELECT gti.identity_key, gti.native_id,
-                             coalesce(gtv.name, '未命名群聊') AS title,
+                             coalesce(gtv.name, '未命名对话') AS title,
                              min(gmv.created_at) AS create_time,
                              max(gmv.created_at) AS update_time,
                              count(gmo.id) AS messages,
@@ -581,7 +625,7 @@ class ReaderRepository:
             "snapshot": _snapshot_payload(snapshot),
             "query": normalized,
             "mode": "literal_like",
-            "guidance": "群聊名称和消息正文使用转义后的逐字匹配",
+            "guidance": "名称与消息逐字匹配",
             "items": [
                 {
                     "document_kind": "group_thread",
@@ -611,7 +655,7 @@ class ReaderRepository:
             thread = database.execute(
                 """SELECT gto.id AS observation_id, gto.group_thread_identity_id,
                           gti.identity_key, gti.native_id,
-                          coalesce(gtv.name, '未命名群聊') AS title,
+                          coalesce(gtv.name, '未命名对话') AS title, gtv.raw_json AS thread_raw_json,
                           sr.source_file_path, sr.array_index, sr.json_pointer,
                           sr.raw_sha256 AS source_record_sha256
                      FROM group_thread_observations gto
@@ -696,6 +740,7 @@ class ReaderRepository:
             "snapshot": _snapshot_payload(snapshot),
             "conversation": {
                 "kind": "group_thread",
+                "metadata": {key: value for key, value in json.loads(thread["thread_raw_json"]).items() if key != "messages"},
                 "identity_key": thread["identity_key"],
                 "native_id": thread["native_id"],
                 "title": thread["title"],
@@ -764,7 +809,7 @@ class ReaderRepository:
                           nv.declared_children_json,
                           pi.identity_key AS parent_node_identity_key,
                           cb.depth,
-                          mo.id AS message_observation_id,
+                          mo.id AS message_observation_id, mo.json_pointer AS message_json_pointer,
                           mi.identity_key AS message_identity_key,
                           mi.native_id AS message_native_id,
                           mv.raw_json AS message_raw_json,
@@ -815,7 +860,8 @@ class ReaderRepository:
                 ordered.extend(sorted(set(actual) - set(ordered)))
                 child_options[row["node_identity_key"]] = ordered
             nodes = [
-                _node_payload(row, child_options.get(row["node_identity_key"], []), attachments)
+                _node_payload(row, child_options.get(row["node_identity_key"], []), attachments,
+                              source_kind=snapshot["kind"])
                 for row in node_rows
             ]
             current = [node for node in nodes if node["depth"] is not None]
@@ -865,6 +911,7 @@ class ReaderRepository:
             "snapshot": _snapshot_payload(snapshot),
             "conversation": {
                 "identity_key": conversation["identity_key"],
+                "shares": ArchiveCollections(self).shares(snapshot_id, conversation_id=conversation["native_id"])["items"],
                 "native_id": conversation["native_id"],
                 "title": conversation["title"],
                 "create_time": conversation["create_time"],
@@ -935,7 +982,8 @@ class ReaderRepository:
                     WHERE mo.snapshot_id = ? AND mv.author_role = 'assistant'""",
                 (snapshot_id,),
             ):
-                model_counts[_message_model(row["raw_json"]) or "unlabeled"] += 1
+                model = message_model(_parse_json(row["raw_json"], {})) if snapshot["kind"] == "chatgpt_official_export" else None
+                model_counts[model or "unlabeled"] += 1
             models = [
                 {"key": key, "count": count}
                 for key, count in sorted(model_counts.items(), key=lambda item: (-item[1], item[0]))
@@ -1008,6 +1056,12 @@ class ReaderRepository:
             """SELECT s.id, s.source_id, s.snapshot_key, s.captured_at, s.captured_at_us,
                       s.imported_at, s.evidence_tree_sha256,
                       so.provider, so.kind, so.source_key, so.identity_scope,
+                      (SELECT coalesce(json_extract(sr.raw_json, '$.email'),
+                        json_extract(sr.raw_json, '$[0].email'),
+                        CASE WHEN so.provider='claude'
+                             THEN json_extract(sr.raw_json, '$[0].email_address') END) FROM source_records sr
+                        WHERE sr.snapshot_id=s.id AND sr.source_file_path IN ('user.json', 'users.json')
+                        AND sr.record_scope='file_root' LIMIT 1) AS account_email,
                       ir.conversations_count, ir.nodes_count, ir.messages_count,
                       ir.group_threads_count, ir.group_messages_count, ir.warnings_count,
                       (SELECT count(*) FROM source_absences sa
@@ -1496,6 +1550,9 @@ class _ReaderRequestHandler(LocalRequestHandler):
             if parsed.path in _STATIC_FILES:
                 self._serve_static(parsed.path)
                 return
+            if parsed.path.startswith("/api/archive/"):
+                self._serve_collection(parsed)
+                return
             if parsed.path in ('/api/activities', '/api/activity-evidence'):
                 from .activities import ActivityError, list_activities, activity_evidence
                 query = urllib.parse.parse_qs(parsed.query)
@@ -1549,12 +1606,16 @@ class _ReaderRequestHandler(LocalRequestHandler):
                     query=_optional_query_text(query, "q"), limit=_query_int(query, "limit", 50),
                     offset=_query_int(query, "offset", 0),
                     identity_scope=_optional_query_text(query,"account") or None,
+                    provider=_optional_query_text(query,"provider") or None,
+                    source_key=_optional_query_text(query,"source_key") or None,
+                    latest_only=_optional_query_text(query,"latest") == "1",
                     snapshot_id=_query_int(query,"snapshot_id",0) or None,
                     month=_optional_query_text(query,"month") or None,
                     date_from=_optional_query_text(query,"date_from") or None,
                     date_to=_optional_query_text(query,"date_to") or None,
                     project=_optional_query_text(query,"project") or None,
-                    time_zone=_optional_query_text(query,"time_zone") or "UTC"))
+                    time_zone=_optional_query_text(query,"time_zone") or "UTC",
+                    shared_only=_optional_query_text(query,"shared") == "1"))
                 return
             if parsed.path == "/api/conversations":
                 query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
@@ -1631,50 +1692,98 @@ class _ReaderRequestHandler(LocalRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return
         except Exception:
-            self._send_error(
-                ReaderError(
-                    "the local reader encountered an unexpected error",
-                    code="internal_error",
-                    status=HTTPStatus.INTERNAL_SERVER_ERROR,
-                )
-            )
+            self._send_internal_error()
 
     def do_HEAD(self) -> None:  # noqa: N802
         self._method_not_allowed()
 
     def do_POST(self) -> None:  # noqa: N802
-        path = urllib.parse.urlsplit(self.path).path
-        if path not in ("/api/feedback", "/api/bookmarks", "/api/position", "/api/project-label"):
-            self._method_not_allowed()
-            return
         try:
-            if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
-                raise ValueError("request body must be application/json")
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 1024 * 1024:
-                raise ValueError("request body must contain 1-1048576 bytes")
-            payload = json.loads(self.rfile.read(length))
-            if not isinstance(payload, dict):
-                raise ValueError("request body must be a JSON object")
-            store = AnnotationStore(self.reader_repository.vault_root)
+            try:
+                path = urllib.parse.urlsplit(self.path).path
+            except ValueError as error:
+                self.close_connection = True
+                raise ReaderError("request path is invalid") from error
+            if path not in ("/api/feedback", "/api/bookmarks", "/api/position", "/api/project-label"):
+                self.close_connection = True
+                self._method_not_allowed()
+                return
+            payload = self._read_json()
             if path == "/api/project-label":
-                result = self.reader_repository.label_project(payload["project_id"], payload["label"])
+                project_id, label = payload.get("project_id"), payload.get("label")
+                if not isinstance(project_id, str) or not isinstance(label, str):
+                    raise ReaderError("project_id and label must be strings")
+                try:
+                    result = self.reader_repository.label_project(project_id, label)
+                except ValueError as error:
+                    raise ReaderError(str(error)) from error
             elif path == "/api/feedback":
                 from .recall import RecallRepository
-                result = RecallRepository(self.reader_repository.vault_root).feedback(**payload)
-            elif path == "/api/bookmarks":
-                source = self.reader_repository.citation(payload["source_id"])
-                result = store.bookmark(source["message_id"], payload["source_id"],
-                    payload.get("title", ""), topic=payload.get("topic", ""),
-                    note=payload.get("note", ""), remove=bool(payload.get("remove")))
+                text_fields = ("message_id", "action", "note", "assertion_kind")
+                nullable_fields = ("valid_from", "valid_until", "replacement_message_id")
+                if payload.keys() - set(text_fields + nullable_fields):
+                    raise ReaderError("unexpected field in feedback")
+                if not all(isinstance(payload.get(name), str) for name in ("message_id", "action")):
+                    raise ReaderError("message_id and action must be strings")
+                for name in ("note", "assertion_kind"):
+                    if name in payload and not isinstance(payload[name], str):
+                        raise ReaderError(f"{name} must be a string")
+                for name in nullable_fields:
+                    if payload.get(name) is not None and not isinstance(payload[name], str):
+                        raise ReaderError(f"{name} must be a string or null")
+                try:
+                    result = RecallRepository(self.reader_repository.vault_root).feedback(**payload)
+                except ValueError as error:
+                    raise ReaderError(str(error)) from error
             else:
-                source = self.reader_repository.citation(payload["source_id"])
-                result = store.position(source["snapshot_key"], source["conversation_id"], source["message_id"])
+                source_id = payload.get("source_id")
+                if type(source_id) not in (int, str):
+                    raise ReaderError("source_id must be an integer or string")
+                source = self.reader_repository.citation(source_id)
+                store = AnnotationStore(self.reader_repository.vault_root)
+                if path == "/api/bookmarks":
+                    title, topic, note = (payload.get(name, "") for name in ("title", "topic", "note"))
+                    remove = payload.get("remove", False)
+                    if not all(isinstance(value, str) for value in (title, topic, note)):
+                        raise ReaderError("title, topic and note must be strings")
+                    if not isinstance(remove, bool):
+                        raise ReaderError("remove must be a boolean")
+                    result = store.bookmark(
+                        source["message_id"], source_id, title, topic=topic, note=note, remove=remove
+                    )
+                else:
+                    result = store.position(source["snapshot_key"], source["conversation_id"], source["message_id"])
             self._send_json(result)
         except ReaderError as error:
             self._send_error(error)
-        except (ValueError, TypeError, KeyError) as error:
-            self._send_error(ReaderError(str(error)))
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:
+            self._send_internal_error()
+
+    def _read_json(self) -> dict[str, Any]:
+        content_type = self.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        if content_type != "application/json":
+            self.close_connection = True
+            raise ReaderError("request body must be application/json")
+        try:
+            body = self._read_post_body(1024 * 1024)
+        except ValueError as error:
+            raise ReaderError(str(error)) from error
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError) as error:
+            raise ReaderError("request body must be valid JSON") from error
+        if not isinstance(payload, dict):
+            raise ReaderError("request body must be a JSON object")
+        return payload
+
+    def _send_internal_error(self) -> None:
+        self._send_error(ReaderError(
+            "the local reader encountered an unexpected error",
+            code="internal_error",
+            status=HTTPStatus.INTERNAL_SERVER_ERROR,
+        ))
 
     def do_PUT(self) -> None:  # noqa: N802
         self._method_not_allowed()
@@ -1714,19 +1823,62 @@ class _ReaderRequestHandler(LocalRequestHandler):
 
     def _serve_asset(self, sha256: str) -> None:
         with self.reader_repository.open_asset(sha256) as asset:
-            encoded = urllib.parse.quote(asset.download_name, safe="")
-            self.send_response(HTTPStatus.OK)
-            self._security_headers()
-            self.send_header("Content-Type", asset.content_type)
-            self.send_header("Content-Length", str(asset.size_bytes))
-            self.send_header("Cache-Control", "private, no-store")
-            self.send_header(
-                "Content-Disposition",
-                f"attachment; filename=\"attachment\"; filename*=UTF-8''{encoded}",
-            )
-            self.end_headers()
-            for chunk in iter(lambda: asset.file.read(1024 * 1024), b""):
-                self.wfile.write(chunk)
+            self._send_opened_asset(asset)
+
+    def _send_opened_asset(self, asset: OpenedAsset) -> None:
+        encoded = urllib.parse.quote(asset.download_name, safe="")
+        self.send_response(HTTPStatus.OK)
+        self._security_headers()
+        self.send_header("Content-Type", asset.content_type)
+        self.send_header("Content-Length", str(asset.size_bytes))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header(
+            "Content-Disposition",
+            f"attachment; filename=\"attachment\"; filename*=UTF-8''{encoded}",
+        )
+        self.end_headers()
+        for chunk in iter(lambda: asset.file.read(1024 * 1024), b""):
+            self.wfile.write(chunk)
+
+    def _serve_collection(self, parsed) -> None:
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        collection = ArchiveCollections(self.reader_repository)
+        kind = parsed.path.removeprefix('/api/archive/')
+        def text(key):
+            return _optional_query_text(query, key)
+        if kind == 'record':
+            self._send_json(collection.record(_required_query_int(query, 'record_id')))
+            return
+        if kind in ('file', 'file-detail'):
+            record_id = _required_query_int(query, 'record_id')
+            if kind == 'file-detail':
+                self._send_json(collection.file(record_id))
+            else:
+                with collection.open_file(record_id) as asset:
+                    self._send_opened_asset(asset)
+            return
+        snapshot_id = _required_query_int(query, 'snapshot_id')
+        if kind == 'download':
+            with collection.open_evidence(snapshot_id, text('path')) as asset:
+                self._send_opened_asset(asset)
+            return
+        if kind == 'works':
+            result = collection.works(snapshot_id, text('q'), text('kind'))
+        elif kind == 'work':
+            result = collection.work(snapshot_id, text('id'), text('version'))
+        elif kind == 'source':
+            result = collection.source(snapshot_id, text('id'), text('revision') or 'HEAD', text('path'))
+        elif kind == 'files':
+            result = collection.files(snapshot_id, text('q'), text('kind'), text('status'),
+                _query_int(query, 'limit', 50), _query_int(query, 'offset', 0),
+                date_from=text('date_from'), date_to=text('date_to'), project=text('project'), time_zone=text('time_zone') or 'UTC')
+        elif kind == 'shares':
+            result = collection.shares(snapshot_id, text('q'))
+        elif kind == 'account':
+            result = collection.account(snapshot_id)
+        else:
+            raise ReaderError('归档入口不存在。', status=HTTPStatus.NOT_FOUND)
+        self._send_json(result)
 
     def _send_json(self, payload: Mapping[str, Any]) -> None:
         body = json.dumps(
@@ -1754,6 +1906,8 @@ class _ReaderRequestHandler(LocalRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         for name, value in (extra_headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
@@ -1790,6 +1944,7 @@ def _snapshot_payload(row: Mapping[str, Any]) -> dict[str, Any]:
             "kind": row["kind"],
             "source_key": row["source_key"],
             "identity_scope": row["identity_scope"],
+            "account_email": row["account_email"],
         },
         "counts": {
             "conversations": int(row["conversations_count"] or 0),
@@ -1832,13 +1987,30 @@ def _conversation_list_payload(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+_MESSAGE_EVIDENCE = {
+    "claude_export": claude.message_evidence,
+    "deepseek_export": deepseek.message_evidence,
+}
+
+
 def _node_payload(
     row: sqlite3.Row,
     children: Sequence[str],
     attachments: Mapping[int, list[dict[str, Any]]],
+    *,
+    source_kind: str,
 ) -> dict[str, Any]:
     message = None
     if row["message_observation_id"] is not None:
+        text = row["message_text"] or ""
+        chatgpt = source_kind == "chatgpt_official_export"
+        evidence_decoder = _MESSAGE_EVIDENCE.get(source_kind)
+        raw = _parse_json(row["message_raw_json"], {}) if chatgpt or evidence_decoder else {}
+        presentation = message_presentation(raw, text) if chatgpt else {"text": text}
+        if evidence_decoder:
+            evidence = evidence_decoder(raw, row["message_json_pointer"])
+            if evidence:
+                presentation["evidence"] = evidence
         message = {
             "source_id": row["message_observation_id"],
             "identity_key": row["message_identity_key"],
@@ -1850,8 +2022,9 @@ def _node_payload(
             "update_time": row["message_update_time"],
             "status": row["message_status"],
             "recipient": row["recipient"],
-            **message_presentation(_parse_json(row["message_raw_json"], {}), row["message_text"] or ""),
-            "model": _message_model(row["message_raw_json"]),
+            **presentation,
+            "model": message_model(raw),
+            "json_pointer": row["message_json_pointer"],
             "attachments": attachments.get(int(row["message_observation_id"]), []),
         }
     return {
@@ -1863,21 +2036,6 @@ def _node_payload(
         "json_pointer": row["node_json_pointer"],
         "message": message,
     }
-
-
-def _message_model(raw_json: Any) -> str | None:
-    raw = _parse_json(raw_json, {})
-    if not isinstance(raw, dict):
-        return None
-    metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
-    for value in (
-        metadata.get("model_slug"),
-        metadata.get("model_name"),
-        raw.get("model_slug"),
-    ):
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return None
 
 
 def _count_rows(database: sqlite3.Connection, sql: str, snapshot_id: int) -> list[dict[str, Any]]:

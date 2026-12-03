@@ -113,6 +113,9 @@ def relate_memories(*, vault_root, candidate_id, other_id, relation, effective_f
         before = capture(db, [candidate_id, other_id])
         old, new = (json.loads(json.dumps(before[key]['lifecycle'])) for key in (candidate_id, other_id))
         if relation == 'supersedes':
+            requested_replacement = dict(candidate_id=other_id, effective_from=effective_from)
+            if old['replacement'] is not None and old['replacement'] != requested_replacement:
+                raise LifecycleError('memory already has a replacement; undo that relation before changing it')
             if any(item['candidate']['status'] != 'confirmed' for item in before.values()):
                 raise LifecycleError('both memories must be confirmed before replacement')
             if old['scope_type'] == 'unknown' or (old['scope_type'], old['scope_key']) != (new['scope_type'], new['scope_key']):
@@ -129,9 +132,11 @@ def relate_memories(*, vault_root, candidate_id, other_id, relation, effective_f
                 seen.add(cursor)
                 replacement = capture(db, [cursor])[cursor]['lifecycle']['replacement']
                 cursor = replacement['candidate_id'] if replacement else None
-            old['replacement'] = dict(candidate_id=other_id, effective_from=effective_from)
+            old['replacement'] = requested_replacement
         else:
             active = relation == 'conflict'
+            if not active and not old['conflicts'].get(other_id):
+                raise LifecycleError('these memories have no unresolved conflict')
             old['conflicts'][other_id] = active
             new['conflicts'][candidate_id] = active
         _store(db, candidate_id, old)
@@ -198,12 +203,20 @@ def current_profile(*, vault_root, as_of=None, scope_type='global', scope_key=No
                     and replacement['candidate_id'] in states
                     and states[replacement['candidate_id']]['candidate']['status'] == 'confirmed')
 
+    def visible_in_view(state):
+        return (
+            (state['scope_type'] in ('unknown', 'global')
+             or (state['scope_type'], state['scope_key']) == (scope_type, scope_key))
+            and (not state['valid_from'] or state['valid_from'] <= as_of)
+            and (not state['valid_until'] or as_of < state['valid_until'])
+        )
+
     included, review = [], []
     for candidate_id, item in states.items():
         candidate, state = item['candidate'], item['lifecycle']
         if candidate['status'] != 'confirmed':
             continue
-        if state['scope_type'] not in ('unknown', 'global') and (state['scope_type'], state['scope_key']) != (scope_type, scope_key):
+        if not visible_in_view(state):
             continue
         reasons = []
         correction = feedback.get(candidate['source_message_identity_key'])
@@ -213,10 +226,6 @@ def current_profile(*, vault_root, as_of=None, scope_type='global', scope_key=No
             reasons.append('unknown_scope')
         if state['applicability'] == 'unknown' or state['valid_from'] is None:
             reasons.append('unknown_validity')
-        if state['valid_from'] and as_of < state['valid_from']:
-            continue
-        if state['valid_until'] and as_of >= state['valid_until']:
-            continue
         replacement = state['replacement']
         if replacement and as_of >= replacement['effective_from']:
             target = states.get(replacement['candidate_id'])
@@ -225,10 +234,7 @@ def current_profile(*, vault_root, as_of=None, scope_type='global', scope_key=No
             reasons.append('replacement_requires_review')
         if any(active and other in states and states[other]['candidate']['status'] == 'confirmed'
                and not superseded(states[other]['lifecycle'])
-               and states[other]['lifecycle']['scope_type'] in ('unknown', 'global', state['scope_type'])
-               and (states[other]['lifecycle']['scope_type'] in ('unknown', 'global') or states[other]['lifecycle']['scope_key'] == state['scope_key'])
-               and (not states[other]['lifecycle']['valid_from'] or states[other]['lifecycle']['valid_from'] <= as_of)
-               and (not states[other]['lifecycle']['valid_until'] or as_of < states[other]['lifecycle']['valid_until'])
+               and visible_in_view(states[other]['lifecycle'])
                for other, active in state['conflicts'].items()):
             reasons.append('unresolved_conflict')
         result = dict(candidate, statement=candidate['reviewed_statement'] or candidate['statement'],

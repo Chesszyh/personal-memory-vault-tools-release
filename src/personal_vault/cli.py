@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import sys
+import zipfile
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -13,10 +15,13 @@ from personal_vault.analysis_report import (
     build_snapshot_analysis_report,
 )
 from personal_vault.chatgpt_export import (
-    ChatGPTImportError,
     doctor_chatgpt_export,
     import_chatgpt_export,
 )
+from personal_vault.conversation_archive import ArchiveImportError
+from personal_vault.decode_export import DECODERS, decode_export
+from personal_vault.decoded import DecodeError
+from personal_vault.provider_import import import_export
 from personal_vault.database import DatabaseSchemaError
 from personal_vault.evidence import (
     EvidenceError,
@@ -52,6 +57,8 @@ from personal_vault.memory_store import (
     scan_memory_candidates,
 )
 from personal_vault.memory_review import MemoryReviewError, create_memory_review_server
+from personal_vault.memory_synthesis import MemorySynthesis, SynthesisError
+from personal_vault.synthesis_model import configured_model, synthesize_after_import
 from personal_vault.migration import (
     MigrationError,
     build_chatgpt_migration_pack,
@@ -324,6 +331,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     update_chatgpt.add_argument("root", type=Path, help="New extracted export directory.")
     update_chatgpt.add_argument("vault_root", type=Path, help="Persistent vault root.")
+    update_chatgpt.add_argument("--synthesize", action="store_true", help="Refresh automatic memories after validation.")
+    update_chatgpt.add_argument("--synthesis-limit", type=int, default=8, help="Maximum model calls after import.")
     update_chatgpt.add_argument(
         "--identity-scope",
         required=True,
@@ -407,11 +416,33 @@ def build_parser() -> argparse.ArgumentParser:
     cuh_verify.add_argument("vault_root", type=Path)
 
     memory_parser = commands.add_parser(
-        "memory", help="Create and review evidence-linked personal memory candidates."
+        "memory", help="Synthesize, retrieve, and correct evidence-linked personal memories."
     )
     memory_commands = memory_parser.add_subparsers(
         dest="memory_command", required=True
     )
+    synthesis = memory_commands.add_parser("synthesize", help="Process unsynthesized ChatGPT messages with a model.")
+    synthesis.add_argument("vault_root", type=Path)
+    synthesis.add_argument("--limit", type=int, default=8, help="Maximum model calls.")
+    synthesis.add_argument("--account", help="Process only this archive account scope.")
+    synthesis.add_argument("--base-url")
+    synthesis.add_argument("--model")
+    synthesis.add_argument("--key-env", help="Name of the environment variable containing the API key.")
+    recall = memory_commands.add_parser("recall", help="Retrieve synthesized memories with their sources.")
+    recall.add_argument("vault_root", type=Path)
+    recall.add_argument("query", nargs="?", default="")
+    recall.add_argument("--project", help="Include memories scoped to this archive project ID.")
+    recall.add_argument("--as-of")
+    recall.add_argument("--memory-id", type=int)
+    recall.add_argument("--history", action="store_true")
+    recall.add_argument("--limit", type=int, default=8)
+    correction = memory_commands.add_parser("correct", help="Correct, suppress, or restore an automatic memory.")
+    correction.add_argument("vault_root", type=Path)
+    correction.add_argument("memory_id", type=int)
+    corrections = correction.add_mutually_exclusive_group(required=True)
+    corrections.add_argument("--statement")
+    corrections.add_argument("--forget", action="store_true")
+    corrections.add_argument("--restore", action="store_true")
     memory_scan = memory_commands.add_parser(
         "scan", help="Create pending candidates from explicit current-branch user statements."
     )
@@ -501,11 +532,21 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_snapshot.add_argument("output_directory", type=Path)
 
     adapter_parser = commands.add_parser(
-        "adapter", help="Validate source-neutral output from future provider adapters."
+        "adapter", help="Decode, import or validate local export data."
     )
     adapter_commands = adapter_parser.add_subparsers(
         dest="adapter_command", required=True
     )
+    adapter_decode = adapter_commands.add_parser("decode", help="Write decoded conversation NDJSON to stdout.")
+    adapter_decode.add_argument("provider", choices=DECODERS)
+    adapter_decode.add_argument("export", type=Path)
+    adapter_decode.add_argument("--identity-scope")
+    adapter_import = adapter_commands.add_parser("import", help="Import a local provider export into the vault.")
+    adapter_import.add_argument("provider", choices=("claude", "deepseek"))
+    adapter_import.add_argument("export", type=Path)
+    adapter_import.add_argument("vault_root", type=Path)
+    adapter_import.add_argument("--identity-scope")
+    adapter_import.add_argument("--captured-at")
     adapter_validate = adapter_commands.add_parser(
         "validate-jsonl", help="Validate a pmv.interchange-event.v1 JSONL stream."
     )
@@ -624,7 +665,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.replay,
                 runtime_extension_id=args.runtime_extension_id,
                 observed_database_names=args.observed_database_name,
-                chrome_exited=True,
             )
             print(
                 json.dumps(
@@ -637,9 +677,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.command == "extension-recovery"
             and args.recovery_command == "install"
         ):
-            workspace = install_recovery_indexeddb(
-                args.replay, chrome_exited=True
-            )
+            workspace = install_recovery_indexeddb(args.replay)
             print(
                 json.dumps(
                     {"status": "installed", **_replay_payload(workspace)},
@@ -652,9 +690,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             and args.recovery_command == "validate"
         ):
             run = args.run or discover_export_run(args.replay)
-            export = validate_export_run(
-                run, replay_root=args.replay, chrome_exited=True
-            )
+            export = validate_export_run(run, replay_root=args.replay)
             print(json.dumps(_validated_export_payload(export), ensure_ascii=False))
             return 0
         if (
@@ -664,10 +700,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             first_run = args.first_run or discover_export_run(args.first_replay)
             second_run = args.second_run or discover_export_run(args.second_replay)
             first = validate_export_run(
-                first_run, replay_root=args.first_replay, chrome_exited=True
+                first_run, replay_root=args.first_replay
             )
             second = validate_export_run(
-                second_run, replay_root=args.second_replay, chrome_exited=True
+                second_run, replay_root=args.second_replay
             )
             comparison = compare_replay_exports(first, second)
             print(
@@ -719,6 +755,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 captured_at=args.captured_at,
                 manifest_path=args.manifest,
             )
+            synthesis = synthesize_after_import(
+                args.vault_root, requested=args.synthesize, limit=args.synthesis_limit, account=args.identity_scope
+            ) if result.validation.ok else None
             print(
                 json.dumps(
                     {
@@ -739,11 +778,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         },
                         "archive_validation_ok": result.validation.ok,
                         "report_path": str(result.report_path),
+                        **({"memory_synthesis": synthesis} if synthesis is not None else {}),
                     },
                     ensure_ascii=False,
                 )
             )
-            return 0 if result.validation.ok else 1
+            if not result.validation.ok:
+                return 1
+            return 2 if synthesis is not None and synthesis["status"] == "failed" else 0
         if args.command == "export" and args.export_command == "conversation-html":
             result = export_conversation_html(
                 vault_root=args.vault_root,
@@ -829,6 +871,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             fields.pop("command")
             fields.pop("cuh_command")
             print(json.dumps(handlers[args.cuh_command](**fields), ensure_ascii=False))
+            return 0
+        if args.command == "memory" and args.memory_command == "synthesize":
+            model = configured_model(args.base_url, args.model, args.key_env)
+            result = MemorySynthesis(args.vault_root).run(model, limit=args.limit, account=args.account)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        if args.command == "memory" and args.memory_command == "recall":
+            result = MemorySynthesis(args.vault_root).recall(
+                args.query, project=args.project, as_of=args.as_of, memory_id=args.memory_id,
+                history=args.history, limit=args.limit,
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        if args.command == "memory" and args.memory_command == "correct":
+            action = "forget" if args.forget else "restore" if args.restore else "correct"
+            result = MemorySynthesis(args.vault_root).correct(args.memory_id, action=action, statement=args.statement)
+            print(json.dumps(result, ensure_ascii=False))
             return 0
         if args.command == "memory" and args.memory_command in ("lifecycle", "relate", "undo", "history"):
             handlers = {"lifecycle": update_lifecycle, "relate": relate_memories, "undo": undo_lifecycle, "history": memory_history}
@@ -921,6 +980,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 0
+        if args.command == "adapter" and args.adapter_command == "decode":
+            decode_export(args.provider, args.export, sys.stdout, scope=args.identity_scope)
+            return 0
+        if args.command == "adapter" and args.adapter_command == "import":
+            print(json.dumps(import_export(
+                args.provider, args.export, args.vault_root, scope=args.identity_scope,
+                captured_at=args.captured_at,
+            ), ensure_ascii=False))
+            return 0
         if args.command == "adapter" and args.adapter_command == "validate-jsonl":
             result = validate_interchange_jsonl(args.path)
             print(
@@ -934,7 +1002,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ActivityError,
         LifecycleError,
         EvidenceError,
-        ChatGPTImportError,
+        DecodeError,
+        ArchiveImportError,
+        zipfile.BadZipFile,
         DatabaseSchemaError,
         ExtensionRecoveryError,
         ReaderError,
@@ -942,6 +1012,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ArchiveExportError,
         MemoryStoreError,
         MemoryReviewError,
+        SynthesisError,
         MigrationError,
         AnalysisReportError,
         InterchangeError,

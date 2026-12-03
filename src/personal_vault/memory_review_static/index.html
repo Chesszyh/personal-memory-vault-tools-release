@@ -23,7 +23,7 @@
               </svg>
             </span>
             <div class="brand-copy">
-              <strong>记忆审核工作台</strong>
+              <strong>记忆工作台</strong>
               <small>PERSONAL MEMORY VAULT</small>
             </div>
           </div>
@@ -33,6 +33,7 @@
               <kbd>?</kbd><span>快捷键</span>
             </button>
             <button id="help-toggle" class="quiet-button" type="button">判断指南</button>
+            <button id="automatic-memory-open" class="quiet-button" type="button">自动记忆</button>
             <button id="theme-toggle" class="icon-button" type="button" aria-label="切换深浅主题" title="切换深浅主题">
               <svg class="sun-moon-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="12" cy="12" r="5"></circle>
@@ -291,6 +292,20 @@
 
       <button id="drawer-backdrop" class="drawer-backdrop" type="button" tabindex="-1" aria-label="关闭抽屉"></button>
       <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+      <dialog id="automatic-memory-dialog" class="modal automatic-memory" aria-labelledby="automatic-memory-title">
+        <header>
+          <h2 id="automatic-memory-title">自动记忆</h2>
+          <form method="dialog"><button class="quiet-button" type="submit">关闭</button></form>
+        </header>
+        <form id="automatic-memory-search">
+          <label>搜索记忆<input name="q" type="search" maxlength="512" autocomplete="off"></label>
+          <label><input name="history" type="checkbox">显示历史和停用记忆</label>
+          <button class="quiet-button" type="submit">搜索</button>
+        </form>
+        <p id="automatic-memory-status" role="status"></p>
+        <div id="automatic-memory-list"></div>
+      </dialog>
 
       <div id="rebuild-modal" class="modal-backdrop" hidden>
         <section class="modal" role="dialog" aria-modal="true" aria-labelledby="rebuild-title">

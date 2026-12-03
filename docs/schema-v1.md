@@ -94,8 +94,12 @@ as warnings.
 
 `group_chats.json` is projected into separate group-thread, group-message, and
 group-attachment tables. It remains distinct from the ordinary conversation
-DAG. Other auxiliary JSON families remain available through generic source
-records even when they do not yet have normalized projections.
+DAG. The file can also contain Dot personal-assistant conversations; the export
+filename alone does not establish a multi-person chat. Other auxiliary JSON families remain available through generic source
+records even when they do not yet have normalized projections. The reader
+projects sites, pages, library files, shares, and account settings from these
+source records without changing the canonical schema; see
+[reader collections](reader-collections.md).
 
 ## Assets and references
 
@@ -192,6 +196,6 @@ The following design goals are not implemented by schema v2:
   attachment class;
 - annual/topic collections and batch PDF exports (whole-Snapshot HTML is implemented);
 - static HTML exports for normalized group chats (the local reader is implemented);
-- provider-specific ingestion for Gemini, DeepSeek, Claude, WeChat, and QQ;
+- provider-specific ingestion for Gemini, WeChat, and QQ;
 - automatic model-based memory extraction, conflict resolution, and
   cross-provider reconciliation.

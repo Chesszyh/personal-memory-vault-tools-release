@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>个人档案</title>
+  <script src="/static/theme.js"></script>
+  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/activities.css">
+  <link rel="stylesheet" href="/static/collections.css">
+  <script type="module" src="/static/collections.js"></script>
+</head>
+<body class="activity-page collection-page">
+  <div class="activity-shell">
+    <aside class="activity-sidebar">
+      <a class="activity-brand" href="/">个人对话档案</a>
+      <nav aria-label="归档导航">
+        <a href="/">聊天归档</a>
+        <a href="/archive/works" data-collection="works">网站与文档</a>
+        <a href="/archive/files" data-collection="files">文件库</a>
+        <a href="/archive/shares" data-collection="shares">分享记录</a>
+        <a href="/archive/account" data-collection="account">账号与设置</a>
+      </nav>
+    </aside>
+    <main class="activity-main">
+      <header class="activity-header">
+        <h1 id="collection-heading">个人档案</h1>
+        <button id="collection-theme" class="activity-button" type="button">切换主题</button>
+      </header>
+      <section class="activity-content">
+        <label class="collection-scope">导出快照<select id="collection-snapshot" aria-label="导出快照"></select></label>
+        <form id="collection-search" role="search">
+          <input id="collection-query" type="search" placeholder="搜索名称" aria-label="搜索名称" maxlength="512">
+          <select id="collection-kind" aria-label="类型" hidden></select>
+          <select id="collection-status" aria-label="文件状态" hidden>
+            <option value="">全部状态</option><option value="resolved">有原件</option>
+            <option value="unresolved">仅有记录</option><option value="ambiguous">待匹配</option>
+          </select>
+          <details id="collection-file-filters" hidden>
+            <summary>按日期和项目筛选</summary>
+            <div class="collection-filter-fields">
+              <label>开始日期<input id="file-date-from" type="date"></label>
+              <label>结束日期<input id="file-date-to" type="date"></label>
+              <label>所属项目<select id="file-project"><option value="">全部项目</option></select></label>
+            </div>
+          </details>
+          <button class="activity-button" type="submit">搜索</button>
+          <button id="collection-clear" class="activity-button" type="button">清除</button>
+        </form>
+        <p id="collection-status-text" role="status" aria-live="polite"></p>
+        <div id="collection-content" aria-busy="true"></div>
+        <button id="collection-more" class="activity-button" type="button" hidden>加载更多</button>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

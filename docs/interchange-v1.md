@@ -1,7 +1,8 @@
 # Source-neutral adapter interchange v1
 
-`pmv.interchange-event.v1` is the boundary for future Gemini, DeepSeek,
-Claude, WeChat, QQ, and other source adapters. Provider parsers retain their
+`pmv.interchange-event.v1` is an event-oriented exchange contract for source
+adapters. The conversation-oriented CLI uses the NDJSON format described in
+[provider exports](provider-exports.md). Provider parsers retain their
 own raw snapshots; they emit one JSON object per line without pretending that
 different providers share an original schema.
 

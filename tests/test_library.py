@@ -24,6 +24,10 @@ class LibraryTests(unittest.TestCase):
         by_id = {item["native_id"]: item for item in data["items"]}
         self.assertEqual(by_id["c1"]["snapshot_id"], 2)
         self.assertEqual(by_id["c3"]["snapshot_id"], 1)
+        latest = self.reader.library(provider="openai", latest_only=True)
+        self.assertEqual({item["native_id"] for item in latest["items"]}, {"c1", "c2"})
+        old = self.reader.library(provider="openai", latest_only=True, snapshot_id=1)
+        self.assertIn("c3", {item["native_id"] for item in old["items"]})
         page = self.reader.library(limit=1)
         following = self.reader.library(limit=1, offset=page["pagination"]["next_offset"])
         self.assertNotEqual(page["items"][0]["identity_key"], following["items"][0]["identity_key"])
@@ -87,7 +91,7 @@ class LibraryTests(unittest.TestCase):
                 self.reader.library(**filters)
 
     def test_presentation_removes_internal_citations_without_mutating_source(self):
-        from personal_vault.reader_content import message_presentation
+        from personal_vault.decoders.chatgpt import message_presentation
         raw=dict(content=dict(content_type='text',parts=['Sentence citeturn310843search7 end']))
         before=json.dumps(raw,ensure_ascii=False)
         self.assertEqual(message_presentation(raw,raw['content']['parts'][0])['text'],'Sentence  end')

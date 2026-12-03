@@ -654,6 +654,108 @@ function handleGlobalKeydown(event) {
   }
 }
 
+function bindAutomaticMemory() {
+  const dialog = byId("automatic-memory-dialog");
+  const search = byId("automatic-memory-search");
+  const status = byId("automatic-memory-status");
+  const list = byId("automatic-memory-list");
+  const usageLabels = {
+    standing: "长期记忆", dated: "带日期的记录", uncertain: "待确认的历史",
+    forgotten: "已停用", user_corrected: "已手动纠正",
+  };
+  let request = 0;
+
+  async function load() {
+    const current = ++request;
+    const form = new FormData(search);
+    const params = new URLSearchParams({q: form.get("q"), limit: "30"});
+    if (form.has("history")) params.set("history", "1");
+    status.textContent = "正在读取…";
+    try {
+      const result = await api("/api/memories?" + params);
+      if (current !== request) return;
+      clear(list);
+      status.textContent = result.items.length ? "" : "未找到记忆";
+      const seen = new Set();
+      for (const item of result.items) {
+        const card = node("article", "automatic-memory-card");
+        const usage = item.relation === "conflicts" ? "历史记录存在冲突" : usageLabels[item.usage];
+        card.append(node("h3", "", item.topic), node("small", "", usage + " · " + formatDate(item.stated_at)));
+        if (item.statement) card.append(node("p", "", item.statement));
+        for (const source of item.evidence) {
+          const url = new URL(source.reader_url, window.location.href);
+          if (!["http:", "https:"].includes(url.protocol)) continue;
+          const link = node("a", "", (source.title || "来源消息") + " · " + formatDate(source.stated_at));
+          link.href = url.href;
+          link.target = "_blank";
+          link.rel = "noreferrer";
+          card.append(link);
+        }
+        if (!seen.has(item.memory_id)) card.append(editor(item));
+        seen.add(item.memory_id);
+        list.append(card);
+      }
+    } catch (error) {
+      if (current === request) status.textContent = error.message;
+    }
+  }
+
+  function editor(item) {
+    const panel = node("details", "original-disclosure");
+    panel.append(node("summary", "", "修改记忆"));
+    const form = node("form");
+    const label = node("label", "", "记忆表述");
+    const input = node("textarea");
+    input.maxLength = 600;
+    input.value = item.statement;
+    label.append(input);
+    form.append(label);
+    const actions = [
+      ["correct", "保存纠正", "primary-button compact"],
+      item.usage === "forgotten" || item.usage === "user_corrected"
+        ? ["restore", "恢复自动记忆", "quiet-button"]
+        : ["forget", "停用记忆", "quiet-button"],
+    ];
+    if (item.usage === "user_corrected") actions.push(["forget", "停用记忆", "quiet-button"]);
+    for (const [action, title, style] of actions) {
+      const button = node("button", style, title);
+      button.type = "button";
+      button.addEventListener("click", async () => {
+        if (action === "correct" && !input.value.trim()) {
+          status.textContent = "请输入记忆表述";
+          input.focus();
+          return;
+        }
+        const payload = {memory_id: item.memory_id, action};
+        if (action === "correct") payload.statement = input.value;
+        const buttons = form.querySelectorAll("button");
+        buttons.forEach(control => { control.disabled = true; });
+        try {
+          await api("/api/memories/corrections", {method: "POST", body: JSON.stringify(payload)});
+          await load();
+        } catch (error) {
+          status.textContent = error.message;
+          buttons.forEach(control => { control.disabled = false; });
+        }
+      });
+      form.append(button);
+    }
+    form.addEventListener("submit", event => event.preventDefault());
+    panel.append(form);
+    return panel;
+  }
+
+  byId("automatic-memory-open").addEventListener("click", () => {
+    dialog.showModal();
+    load();
+  });
+  search.addEventListener("submit", event => {
+    event.preventDefault();
+    load();
+  });
+  search.elements.history.addEventListener("change", load);
+}
+
 function bind() {
   Object.assign(elements, {
     saveState: byId("save-state"),
@@ -846,7 +948,10 @@ function bind() {
   });
   elements.rebuildConfirm.addEventListener("click", rebuild);
 
-  document.addEventListener("keydown", handleGlobalKeydown);
+  bindAutomaticMemory();
+  document.addEventListener("keydown", event => {
+    if (!byId("automatic-memory-dialog").open) handleGlobalKeydown(event);
+  });
 }
 
 document.addEventListener("DOMContentLoaded", async () => {

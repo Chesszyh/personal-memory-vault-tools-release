@@ -59,6 +59,57 @@ class LifecycleTests(unittest.TestCase):
                             relation='supersedes', effective_from='2026-10-02')
         self.assertTrue(memory_history(vault_root=self.vault, candidate_id=old)['items'])
 
+    def test_conflict_only_blocks_both_memories_where_they_overlap(self):
+        global_id, project_id = self.ids[:2]
+        update_lifecycle(
+            vault_root=self.vault, candidate_id=global_id, scope_type='global',
+            valid_from='2026-09-01', applicability='active',
+        )
+        update_lifecycle(
+            vault_root=self.vault, candidate_id=project_id, scope_type='project', scope_key='A',
+            valid_from='2026-09-15', valid_until='2026-10-02', applicability='active',
+        )
+        relate_memories(
+            vault_root=self.vault, candidate_id=global_id, other_id=project_id, relation='conflict',
+        )
+        profile = self.view()
+        self.assertEqual(profile['items'], [])
+        self.assertEqual(
+            {item['candidate_id'] for item in profile['needs_review']
+             if 'unresolved_conflict' in item['review_reasons']},
+            {global_id, project_id},
+        )
+        global_profile = current_profile(vault_root=self.vault, as_of='2026-10-01')
+        for view in (self.view('2026-09-14'), self.view('2026-10-02'), self.view(key='B'), global_profile):
+            self.assertEqual([item['candidate_id'] for item in view['items']], [global_id])
+
+    def test_replacement_cannot_be_rewritten_and_can_continue_as_a_chain(self):
+        old, first, second = self.ids
+        self.apply(old)
+        for candidate, start in ((first, '2026-09-20'), (second, '2026-10-20')):
+            update_lifecycle(
+                vault_root=self.vault, candidate_id=candidate, scope_type='project', scope_key='A',
+                valid_from=start, applicability='active',
+            )
+        relate_memories(
+            vault_root=self.vault, candidate_id=old, other_id=first,
+            relation='supersedes', effective_from='2026-09-20',
+        )
+        history = memory_history(vault_root=self.vault)
+        for target, effective in ((first, '2026-10-20'), (second, '2026-10-20')):
+            with self.assertRaisesRegex(LifecycleError, 'already has a replacement'):
+                relate_memories(
+                    vault_root=self.vault, candidate_id=old, other_id=target,
+                    relation='supersedes', effective_from=effective,
+                )
+        self.assertEqual(memory_history(vault_root=self.vault), history)
+        relate_memories(
+            vault_root=self.vault, candidate_id=first, other_id=second,
+            relation='supersedes', effective_from='2026-10-20',
+        )
+        self.assertEqual([item['candidate_id'] for item in self.view()['items']], [first])
+        self.assertEqual([item['candidate_id'] for item in self.view('2026-10-20')['items']], [second])
+
     def test_completed_plan_conflict_resolution_and_undo(self):
         old, new = self.ids[:2]
         event = self.apply(old, valid_until='2026-10-02')
@@ -147,6 +198,10 @@ class LifecycleTests(unittest.TestCase):
     def test_resolving_conflict_does_not_invent_a_replacement(self):
         for key in self.ids[:2]:
             self.apply(key)
+        history = memory_history(vault_root=self.vault)
+        with self.assertRaisesRegex(LifecycleError, 'no unresolved conflict'):
+            relate_memories(vault_root=self.vault, candidate_id=self.ids[0], other_id=self.ids[1], relation='resolve_conflict')
+        self.assertEqual(memory_history(vault_root=self.vault), history)
         relate_memories(vault_root=self.vault, candidate_id=self.ids[0], other_id=self.ids[1], relation='conflict')
         relate_memories(vault_root=self.vault, candidate_id=self.ids[0], other_id=self.ids[1], relation='resolve_conflict')
         self.assertEqual(len(self.view()['items']), 2)

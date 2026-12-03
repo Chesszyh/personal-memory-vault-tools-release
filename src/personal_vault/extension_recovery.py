@@ -14,6 +14,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Sequence
 from urllib.parse import urlencode
@@ -31,6 +32,12 @@ DATABASE_VERSION = 2
 EXPORT_MANIFEST_SCHEMA = "pmv.extension-idb-export-manifest.v1"
 ROW_ENVELOPE_SCHEMA = "pmv.extension-idb-row.v1"
 RECOVERY_STATE_SCHEMA = "pmv.extension-recovery-state.v1"
+_PREFLIGHT_PHASE = "awaiting_missing_database_preflight"
+_EXPORT_PHASE = "indexeddb_installed"
+_CHROME_RUN_RECEIPTS = {
+    _PREFLIGHT_PHASE: "preflight-launch.json",
+    _EXPORT_PHASE: "export-launch.json",
+}
 SOURCE_KIND = "extension_indexeddb_state_snapshot"
 EXPECTED_STORE_NAMES = (
     "turn-events",
@@ -1434,20 +1441,60 @@ def _assert_indexeddb_empty(user_data_directory: Path) -> None:
         )
 
 
+def _lock_replay_transition(operation):
+    @wraps(operation)
+    def locked(replay_root: Path, *args, **kwargs):
+        import fcntl
+
+        root = _resolved_existing_directory(replay_root, "replay workspace")
+        descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ExtensionRecoveryError(
+                    "another recovery operation is running in this workspace"
+                ) from error
+            return operation(root, *args, **kwargs)
+        finally:
+            os.close(descriptor)
+
+    return locked
+
+
+def _require_chrome_run(root: Path, phase: str, state_sha256: str) -> None:
+    step = "preflight" if phase == _PREFLIGHT_PHASE else "export"
+    message = f"a successful Chrome launch and complete exit must be recorded for {step}"
+    try:
+        receipt, _ = _load_json_object(root / _CHROME_RUN_RECEIPTS[phase], "Chrome launch record")
+    except ExtensionRecoveryError as error:
+        raise ExtensionRecoveryError(message) from error
+    if receipt != {"recovery_state_sha256": state_sha256}:
+        raise ExtensionRecoveryError(message)
+
+
+def _require_preflight_run(root: Path, state: dict[str, Any]) -> None:
+    # Confirmation and installation change the state bound to the preflight launch.
+    preflight_state = dict(
+        state, phase=_PREFLIGHT_PHASE, missing_database_preflight=None,
+        installed_indexeddb_directory=None,
+    )
+    preflight_state.pop("installed_at", None)
+    _require_chrome_run(root, _PREFLIGHT_PHASE, _sha256_json(preflight_state))
+
+
+@_lock_replay_transition
 def confirm_missing_database_preflight(
     replay_root: Path,
     *,
     runtime_extension_id: str,
     observed_database_names: Sequence[str],
-    chrome_exited: bool,
 ) -> ReplayWorkspace:
     """Record browser preflight proof only after the isolated Chrome has exited."""
 
     root, state = _load_state(replay_root)
-    if state["phase"] != "awaiting_missing_database_preflight":
+    if state["phase"] != _PREFLIGHT_PHASE:
         raise ExtensionRecoveryError("missing-database preflight is not the current phase")
-    if not chrome_exited:
-        raise ExtensionRecoveryError("Chrome must exit completely before preflight is accepted")
     if runtime_extension_id != state["target_extension_id"]:
         raise ExtensionRecoveryError("preflight extension ID does not match the fixed manifest key")
     if not all(isinstance(name, str) for name in observed_database_names):
@@ -1457,6 +1504,7 @@ def confirm_missing_database_preflight(
     user_data = _state_relative_path(root, state, "user_data_directory")
     _assert_profile_inactive(user_data)
     _assert_indexeddb_empty(user_data)
+    _require_preflight_run(root, state)
     state["phase"] = "ready_to_install"
     state["missing_database_preflight"] = {
         "confirmed_at": _now(),
@@ -1469,22 +1517,18 @@ def confirm_missing_database_preflight(
     return load_replay_workspace(root)
 
 
-def install_recovery_indexeddb(
-    replay_root: Path,
-    *,
-    chrome_exited: bool,
-) -> ReplayWorkspace:
+@_lock_replay_transition
+def install_recovery_indexeddb(replay_root: Path) -> ReplayWorkspace:
     """Install and origin-rename one independent copy after preflight and exit."""
 
     root, state = _load_state(replay_root)
     if state["phase"] != "ready_to_install":
         raise ExtensionRecoveryError("replay is not ready for IndexedDB installation")
-    if not chrome_exited:
-        raise ExtensionRecoveryError("Chrome must exit completely before IndexedDB installation")
     user_data = _state_relative_path(root, state, "user_data_directory")
     staged = _state_relative_path(root, state, "staged_indexeddb_directory")
     _assert_profile_inactive(user_data)
     _assert_indexeddb_empty(user_data)
+    _require_preflight_run(root, state)
     if not staged.is_dir() or staged.is_symlink():
         raise ExtensionRecoveryError("staged IndexedDB recovery copy is missing or unsafe")
     if _payload_fingerprint(staged, state["source_extension_id"]) != state[
@@ -1743,6 +1787,7 @@ def build_isolated_chrome_argv(
     return tuple(argv)
 
 
+@_lock_replay_transition
 def run_isolated_chrome(
     replay_root: Path,
     *,
@@ -1758,14 +1803,16 @@ def run_isolated_chrome(
     """
 
     workspace = load_replay_workspace(replay_root)
-    if workspace.phase not in {
-        "awaiting_missing_database_preflight",
-        "indexeddb_installed",
-    }:
+    if workspace.phase not in _CHROME_RUN_RECEIPTS:
         raise ExtensionRecoveryError(
             "isolated Chrome may run only for preflight or installed export phases"
         )
+    if workspace.phase == _EXPORT_PHASE:
+        root, state = _load_state(workspace.root)
+        _require_preflight_run(root, state)
     argv = build_isolated_chrome_argv(workspace.root, bwrap_binary=bwrap_binary)
+    receipt = workspace.root / _CHROME_RUN_RECEIPTS[workspace.phase]
+    receipt.unlink(missing_ok=True)
     try:
         completed = subprocess.run(
             argv,
@@ -1784,6 +1831,7 @@ def run_isolated_chrome(
         workspace.user_data_directory,
         timeout_seconds=profile_exit_timeout_seconds,
     )
+    _write_json_atomic(receipt, {"recovery_state_sha256": workspace.recovery_state_sha256})
     return ChromeRunResult(
         replay_id=workspace.replay_id,
         phase=workspace.phase,
@@ -2423,16 +2471,14 @@ def validate_export_run(
     run_directory: Path,
     *,
     replay_root: Path,
-    chrome_exited: bool,
 ) -> ValidatedExport:
     """Validate one browser export and stream its rows and external binaries."""
 
-    if not chrome_exited:
-        raise ExtensionRecoveryError("Chrome must exit completely before host validation")
     workspace = load_replay_workspace(replay_root)
-    if workspace.phase != "indexeddb_installed":
+    if workspace.phase != _EXPORT_PHASE:
         raise ExtensionRecoveryError("replay IndexedDB must be installed before validation")
     _assert_profile_inactive(workspace.user_data_directory)
+    _require_chrome_run(workspace.root, _EXPORT_PHASE, workspace.recovery_state_sha256)
     root = _resolved_existing_directory(run_directory, "browser export run")
     if root.parent != workspace.output_directory.resolve(strict=True):
         raise ExtensionRecoveryError(

@@ -233,15 +233,15 @@ def scan_memory_candidates(
                       mi.identity_key AS message_identity_key,
                       mv.raw_sha256, mv.create_time, sd.content
                  FROM current_branch_nodes cb
-                 JOIN node_observations no
-                   ON no.snapshot_id = cb.snapshot_id
-                  AND no.node_identity_id = cb.node_identity_id
-                 JOIN node_identities ni ON ni.id = no.node_identity_id
-                 JOIN conversation_identities ci ON ci.id = ni.conversation_identity_id
-                 JOIN message_observations mo ON mo.node_observation_id = no.id
-                 JOIN message_identities mi ON mi.id = mo.message_identity_id
-                 JOIN message_versions mv ON mv.id = mo.message_version_id
-                 JOIN search_documents sd ON sd.message_version_id = mv.id
+                 CROSS JOIN node_observations no
+                   ON no.snapshot_id = cb.snapshot_id AND no.node_identity_id = cb.node_identity_id
+                 CROSS JOIN message_observations mo
+                   ON mo.snapshot_id = no.snapshot_id AND mo.message_identity_id = no.message_identity_id
+                  AND mo.node_observation_id = no.id
+                 CROSS JOIN conversation_identities ci ON ci.id = cb.conversation_identity_id
+                 CROSS JOIN message_identities mi ON mi.id = mo.message_identity_id
+                 CROSS JOIN message_versions mv ON mv.id = mo.message_version_id
+                 CROSS JOIN search_documents sd ON sd.message_version_id = mv.id
                 WHERE cb.snapshot_id = ? AND mv.author_role = 'user'
                   AND length(trim(sd.content)) >= 8
                 ORDER BY ci.identity_key, cb.depth, mi.identity_key""",
