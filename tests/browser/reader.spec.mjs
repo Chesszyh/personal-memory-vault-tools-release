@@ -200,18 +200,21 @@ for (const type of ['bar','area','scatter','pie','donut']) test('renders '+type+
   await expect(page.locator('#render-test .intel-chart tbody tr')).toHaveCount(2);
 });
 
-test('restores source anchors within the reader with a long sidebar on desktop and mobile',async ({page,serverURL})=>{
-  let sourceId;
+test('restores source anchors within the reader with a long sidebar on desktop and mobile',async ({page,request,serverURL})=>{
   await page.route('**/api/library?*',async route=>{
     const response=await route.fetch();const data=await response.json();
     const seed=data.items[0];data.items.push(...Array.from({length:80},(_,i)=>({...seed,identity_key:'synthetic-'+i,title:'Synthetic sidebar '+i})));
     await route.fulfill({response,json:data});
   });
-  await page.goto(serverURL);
-  const request=page.waitForResponse(response=>response.url().includes('/api/conversations/'));
-  await page.locator('.conversation-item').first().click();
-  const detail=await (await request).json();
-  sourceId=detail.conversation.current_branch.filter(item=>item.message).at(-1).message.source_id;
+  const listResponse = await request.get(serverURL + '/api/library?provider=openai&latest=1&limit=1');
+  await expect(listResponse).toBeOK();
+  const [first] = (await listResponse.json()).items;
+  const detailResponse = await request.get(
+    serverURL + '/api/conversations/' + encodeURIComponent(first.identity_key) + '?snapshot_id=' + first.snapshot_id
+  );
+  await expect(detailResponse).toBeOK();
+  const detail = await detailResponse.json();
+  const sourceId = detail.conversation.current_branch.filter(item => item.message).at(-1).message.source_id;
   for(const width of [1280,390]) {
     await page.setViewportSize({width,height:800});await page.goto(serverURL+'/?source='+sourceId);
     await expect(page.locator('.is-citation-target')).toHaveCount(1);
